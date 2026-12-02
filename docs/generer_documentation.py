@@ -124,7 +124,10 @@ def colorer_ligne(ligne, dans_docstring):
     return "".join(sortie), False
 
 
-def rendre_code(fichier, lignes, plages):
+LIGNES_BLOC_COURT = 32     # un extrait plus court n'est jamais coupe entre deux pages
+
+
+def rendre_code(fichier, lignes, plages, objet):
     corps, dans_doc = [], False
     for k, (a, b) in enumerate(plages):
         if k:
@@ -132,11 +135,54 @@ def rendre_code(fichier, lignes, plages):
         for n in range(a, b + 1):
             texte, dans_doc = colorer_ligne(lignes[n - 1], dans_doc)
             corps.append('<span class="ln">%4d</span> %s' % (n, texte))
-    titre = "%s, lignes %s" % (fichier, ", ".join("%d-%d" % p if p[0] != p[1] else "%d" % p[0] for p in plages))
-    return '<div class="code"><div class="codetitre">%s</div><pre>%s</pre></div>' % (titre, "\n".join(corps))
+    plage_txt = ", ".join("%d-%d" % p if p[0] != p[1] else "%d" % p[0] for p in plages)
+    titre = '<span>%s</span><span class="objet">%s</span><span class="lignes">lignes %s</span>' % (
+        fichier, html.escape(objet), plage_txt)
+    classe = "code court" if len(corps) <= LIGNES_BLOC_COURT else "code"
+    return '<div class="%s"><div class="codetitre">%s</div><pre>%s</pre></div>' % (classe, titre, "\n".join(corps))
 
 
-def assembler():
+def compter_tests():
+    """Nombre de methodes test_* dans tests/*.py (affiche sur la couverture)."""
+    total = 0
+    for f in glob.glob(os.path.join(RACINE, "tests", "test_*.py")):
+        with open(f, encoding="utf-8") as fh:
+            arbre = ast.parse(fh.read())
+        total += sum(1 for n in ast.walk(arbre) if isinstance(n, ast.FunctionDef) and n.name.startswith("test"))
+    return total
+
+
+def numeroter_titres(document):
+    """Donne un ancre (s01, s02...) a chaque <h1>/<h2>, met le numero en valeur, et renvoie la liste
+    (niveau, ancre, numero, titre) qui sert a construire le sommaire."""
+    entrees = []
+
+    def remplacer(m):
+        niveau, contenu = m.group(1), m.group(2).strip()
+        num = re.match(r"(\d+(?:\.\d+)?)\.?\s+(.*)$", contenu, re.S)
+        numero, titre = (num.group(1), num.group(2)) if num else ("", contenu)
+        ancre = "s%02d" % (len(entrees) + 1)
+        entrees.append((int(niveau), ancre, numero, titre))
+        if numero:
+            return '<h%s id="%s"><span class="num">%s</span> <span>%s</span></h%s>' % (niveau, ancre, numero, titre, niveau)
+        return '<h%s id="%s">%s</h%s>' % (niveau, ancre, titre, niveau)
+
+    return re.sub(r"<h([12])>(.*?)</h\1>", remplacer, document, flags=re.S), entrees
+
+
+def construire_sommaire(entrees, pages):
+    lignes = ['<section class="sommaire"><h2 class="titre-sommaire">Sommaire</h2>']
+    for niveau, ancre, numero, titre in entrees:
+        lignes.append('<a class="n%d" href="#%s"><span class="num">%s</span><span>%s</span>'
+                      '<span class="pts"></span><span class="pg">%s</span></a>'
+                      % (niveau, ancre, numero, titre, pages.get(ancre, "")))
+    lignes.append("</section>")
+    return "\n".join(lignes)
+
+
+def assembler(pages=None):
+    """Construit le HTML complet. `pages` associe chaque ancre de titre a son numero de page
+    (connu seulement apres une premiere impression) ; sans lui, le sommaire est sans numeros."""
     sources = charger_sources()
     parties = sorted(glob.glob(os.path.join(DOCS, "source", "*.html")))
     with open(parties[0], encoding="utf-8") as f:
@@ -150,16 +196,22 @@ def assembler():
         fichier, nom = m.group(1), m.group(2)
         lignes, arbre = sources[fichier]
         references.add((fichier, nom))
-        return rendre_code(fichier, lignes, [trouver(arbre, nom)])
+        return rendre_code(fichier, lignes, [trouver(arbre, nom)], nom)
 
     def remplacer_const(m):
         fichier, noms = m.group(1), m.group(2).split(",")
         lignes, arbre = sources[fichier]
-        return rendre_code(fichier, lignes, trouver_constantes(arbre, noms))
+        return rendre_code(fichier, lignes, trouver_constantes(arbre, noms), ", ".join(noms))
 
     document = re.sub(r"<!--CODE (\S+) (\S+)-->", remplacer_code, document)
     document = re.sub(r"<!--CONST (\S+) (\S+)-->", remplacer_const, document)
     document = document.replace("<!--SUITE-->", "")
+
+    # Titres numerotes + sommaire, puis chiffres de la couverture
+    document, entrees = numeroter_titres(document)
+    document = document.replace("<!--SOMMAIRE-->", construire_sommaire(entrees, pages or {}))
+    document = document.replace("<!--STAT tests-->", str(compter_tests()))
+    document = document.replace("<!--STAT extraits-->", str(document.count('<div class="codetitre">')))
 
     # Controle de couverture : chaque classe, methode et fonction doit etre expliquee
     oublis = []
@@ -172,23 +224,68 @@ def assembler():
     return document, oublis
 
 
+def imprimer_pdf(navigateur, source_html, sortie_pdf):
+    """Impression par Chrome/Edge headless ; --generate-pdf-document-outline cree les signets du PDF."""
+    subprocess.run([navigateur, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
+                    "--generate-pdf-document-outline", "--print-to-pdf=" + sortie_pdf,
+                    "file:///" + source_html.replace("\\", "/")],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def pages_des_ancres(chemin_pdf):
+    """Lit dans le PDF produit par Chrome la page de chaque ancre HTML (destinations nommees /Dests).
+    Pages : arbre /Pages -> /Kids parcouru dans l'ordre ; ancres : dictionnaire << /s01 [n 0 R /XYZ ...] >>."""
+    with open(chemin_pdf, "rb") as f:
+        donnees = f.read()
+    objets = {int(m.group(1)): m.group(2)
+              for m in re.finditer(rb"(\d+) 0 obj(.*?)endobj", donnees, re.S)}
+    catalogue = next(o for o in objets.values() if b"/Type /Catalog" in o)
+    ordre = []
+
+    def parcourir(num):
+        corps = objets[num]
+        if re.search(rb"/Type\s*/Pages\b", corps):
+            kids = re.search(rb"/Kids\s*\[([^\]]*)\]", corps).group(1)
+            for k in re.findall(rb"(\d+) 0 R", kids):
+                parcourir(int(k))
+        else:
+            ordre.append(num)
+
+    parcourir(int(re.search(rb"/Pages (\d+) 0 R", catalogue).group(1)))
+    numero_page = {num: i + 1 for i, num in enumerate(ordre)}
+    dests = objets[int(re.search(rb"/Dests (\d+) 0 R", catalogue).group(1))]
+    return {nom.decode(): numero_page[int(page)]
+            for nom, page in re.findall(rb"/([^\s/\[\]<>]+)\s*\[(\d+) 0 R", dests)}
+
+
 def main():
     document, oublis = assembler()
-    sortie_html = os.path.join(DOCS, "Documentation_VeriVote.html")
-    with open(sortie_html, "w", encoding="utf-8") as f:
-        f.write(document)
     if oublis:
         print("ATTENTION, blocs non expliques :\n  " + "\n  ".join(oublis))
     else:
         print("Couverture : toutes les fonctions, classes et methodes sont expliquees.")
+    sortie_html = os.path.join(DOCS, "Documentation_VeriVote.html")
+    sortie_pdf = os.path.join(DOCS, "Documentation_VeriVote.pdf")
+    with open(sortie_html, "w", encoding="utf-8") as f:
+        f.write(document)
     navigateur = next((n for n in NAVIGATEURS if os.path.exists(n)), None)
     if navigateur is None:
         print("Chrome/Edge introuvable : ouvrez %s et imprimez-le en PDF." % sortie_html)
         return 1
-    sortie_pdf = os.path.join(DOCS, "Documentation_VeriVote.pdf")
-    subprocess.run([navigateur, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
-                    "--print-to-pdf=" + sortie_pdf, "file:///" + sortie_html.replace("\\", "/")],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # 1re impression : on y lit la page de chaque titre ; 2e impression : sommaire avec numeros de page.
+    # Les numeros n'occupent pas plus de place que les cases vides, donc la pagination ne bouge pas.
+    imprimer_pdf(navigateur, sortie_html, sortie_pdf)
+    try:
+        pages = pages_des_ancres(sortie_pdf)
+    except (StopIteration, AttributeError, KeyError) as e:
+        print("Numeros de page du sommaire indisponibles (%r) : sommaire sans numeros." % e)
+    else:
+        document, _ = assembler(pages)
+        with open(sortie_html, "w", encoding="utf-8") as f:
+            f.write(document)
+        imprimer_pdf(navigateur, sortie_html, sortie_pdf)
+        if pages_des_ancres(sortie_pdf) != pages:
+            print("ATTENTION : la pagination a change entre les deux passes, sommaire a verifier.")
     print("PDF genere : %s" % sortie_pdf)
     return 0
 

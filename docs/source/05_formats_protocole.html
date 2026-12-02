@@ -35,12 +35,12 @@ JSON invalide (avec ligne et colonne), autre erreur système.</p>
 champ fautif. Les bornes (<code>mini</code>, <code>maxi</code>) servent à refuser les « entiers hors bornes » (ex. <i>g</i> négatif,
 <i>p</i> de plus de 4096 bits pour éviter un déni de service par calcul).</p>
 <h2>11.4 Signature d'objets JSON</h2>
-<!--CODE verivote/formats.py signer_objet-->
-<!--CODE verivote/formats.py verifier_objet-->
 <p><code>signer_objet</code> signe <code>canon(objet sans la signature ni les champs exclus)</code> et range [<i>r</i>, <i>s</i>] dans l'objet.
 <code>verifier_objet</code> fait l'inverse et <b>ne lève jamais d'exception</b> : toute anomalie (signature absente, mal formée, objet qui
 n'est pas un dictionnaire) renvoie simplement <code>False</code>. Utilisé pour <code>election.json</code> (champ <code>sig_autorite</code>),
 chaque bulletin, le PV et <code>archivage.json</code>.</p>
+<!--CODE verivote/formats.py signer_objet-->
+<!--CODE verivote/formats.py verifier_objet-->
 
 <!-- =============================================================== -->
 <h1>12. <code>verivote/protocole.py</code> — phases 1 à 5</h1>
