@@ -1,0 +1,191 @@
+<!-- =============================================================== -->
+<h1>11. <code>verivote/formats.py</code> — encodage, fichiers, validation</h1>
+<!--CODE verivote/formats.py ErreurVeriVote-->
+<p>Exception applicative : toute anomalie (fichier absent, JSON invalide, entier hors bornes, signature incorrecte…) devient une
+<code>ErreurVeriVote</code> avec un message lisible ; la CLI l'affiche et renvoie le code 2. C'est ainsi qu'on satisfait l'exigence
+« l'application ne doit jamais planter sans diagnostic ».</p>
+<h2>11.1 Encodage canonique</h2>
+<!--CODE verivote/formats.py canon-->
+<p><b>Point fondamental</b> : une signature ou une empreinte porte sur des <b>octets</b>, pas sur un « objet ». Or le même objet JSON peut
+s'écrire de mille façons (ordre des clés, espaces, échappements). <code>canon</code> fixe une écriture unique : clés triées
+(<code>sort_keys</code>), séparateurs sans espace, ASCII pur. Le signataire et le vérificateur obtiennent donc exactement les mêmes octets.</p>
+<!--CODE verivote/formats.py contenu_sans-->
+<p>Une signature ne peut pas se signer elle-même : on signe l'objet <b>privé</b> du champ de signature (et, pour un bulletin, du
+champ <code>h</code> ajouté ensuite par le bordereau).</p>
+<h2>11.2 Lecture et écriture de fichiers</h2>
+<!--CODE verivote/formats.py lire_json-->
+<p>Chaque type d'erreur possible est converti en diagnostic précis : fichier introuvable, octets non UTF-8 (fichier tronqué ou binaire),
+JSON invalide (avec ligne et colonne), autre erreur système.</p>
+<!--CODE verivote/formats.py ecrire_json-->
+<!--CODE verivote/formats.py lire_octets-->
+<!--CODE verivote/formats.py ecrire_octets-->
+<p>Écriture lisible (indentation, clés triées comme le demande l'annexe A) ; le dossier est créé au besoin. Les fichiers binaires
+(archive, bordereau) passent par <code>lire_octets</code>/<code>ecrire_octets</code>.</p>
+<h2>11.3 Validation des entrées (défense contre les entrées malveillantes)</h2>
+<!--CODE verivote/formats.py est_entier-->
+<p>Piège Python : <code>True</code> et <code>False</code> sont des <code>int</code> (valant 1 et 0). Sans cette fonction, un attaquant pourrait
+écrire <code>"num": true</code> et passer pour le bulletin n° 1.</p>
+<!--CODE verivote/formats.py exiger_dict-->
+<!--CODE verivote/formats.py exiger_champs-->
+<!--CODE verivote/formats.py exiger_entier-->
+<!--CODE verivote/formats.py exiger_chaine-->
+<!--CODE verivote/formats.py exiger_hex-->
+<!--CODE verivote/formats.py exiger_signature-->
+<p>Petites fonctions « exiger » : elles renvoient la valeur si elle est conforme, sinon lèvent <code>ErreurVeriVote</code> en nommant le
+champ fautif. Les bornes (<code>mini</code>, <code>maxi</code>) servent à refuser les « entiers hors bornes » (ex. <i>g</i> négatif,
+<i>p</i> de plus de 4096 bits pour éviter un déni de service par calcul).</p>
+<h2>11.4 Signature d'objets JSON</h2>
+<!--CODE verivote/formats.py signer_objet-->
+<!--CODE verivote/formats.py verifier_objet-->
+<p><code>signer_objet</code> signe <code>canon(objet sans la signature ni les champs exclus)</code> et range [<i>r</i>, <i>s</i>] dans l'objet.
+<code>verifier_objet</code> fait l'inverse et <b>ne lève jamais d'exception</b> : toute anomalie (signature absente, mal formée, objet qui
+n'est pas un dictionnaire) renvoie simplement <code>False</code>. Utilisé pour <code>election.json</code> (champ <code>sig_autorite</code>),
+chaque bulletin, le PV et <code>archivage.json</code>.</p>
+
+<!-- =============================================================== -->
+<h1>12. <code>verivote/protocole.py</code> — phases 1 à 5</h1>
+<h2>12.1 Constantes, chemins, chronométrage</h2>
+<!--CONST verivote/protocole.py MODES,NOMS-->
+<p>Tailles des paramètres : en <b>démo</b>, <i>p</i> de 128 bits (le sujet propose 128 bits pour des tests rapides), Rabin et DRBG de 256 bits
+(il faut <i>n</i> &gt; <i>M</i> = 192 bits pour Rabin) ; en <b>production</b>, 1024 bits partout (Rabin : deux premiers de 512 bits, comme demandé).
+<code>NOMS</code> centralise les noms de fichiers.</p>
+<!--CODE verivote/protocole.py chemin-->
+<!--CODE verivote/protocole.py chemin_scrutateur-->
+<!--CODE verivote/protocole.py chemin_cle_electeur-->
+<!--CODE verivote/protocole.py Chrono-->
+<p><code>Chrono.mesurer(nom, f, args…)</code> exécute <code>f(args…)</code> et cumule sa durée sous <code>nom</code> : c'est ainsi que
+<code>setup</code>, <code>tally</code> et la simulation publient les temps de calcul par étape (exigence « mesures des temps »).</p>
+
+<h2>12.2 Chargement et validation des fichiers publics</h2>
+<!--CODE verivote/protocole.py valider_election-->
+<p>Vérifie la <b>structure</b> d'<code>election.json</code> : présence de tous les champs, identifiant de 8 octets hexadécimal, au moins
+deux choix distincts, entiers dans leurs bornes (<i>q</i> &lt; <i>p</i>, 2 ≤ <i>g</i> ≤ <i>p</i>−1, <i>n</i><sub>archive</sub> ≥ 2<sup>192</sup>…).
+Renvoie le <code>Domaine</code>. Les contrôles <b>cryptographiques</b> (signature, primalité) sont faits par l'audit : le vote et le
+dépouillement font confiance aux paramètres signés, l'audit ne fait confiance à rien.</p>
+<!--CODE verivote/protocole.py charger_election-->
+<!--CODE verivote/protocole.py message_certificat-->
+<!--CODE verivote/protocole.py certifier-->
+<p><b>Certification</b> : l'autorité signe le message canonique {election, electeur, y}. Inclure l'identifiant d'élection empêche de
+réutiliser un certificat d'une autre élection ; inclure l'identifiant de l'électeur lie la clé à une personne.</p>
+<!--CODE verivote/protocole.py valider_registre-->
+<p>Pour chaque entrée : format, unicité de l'électeur, appartenance de <i>y</i> à G<sub><i>q</i></sub>, validité du certificat. On renvoie le
+dictionnaire {électeur ↦ <i>y</i>} des seules entrées valides (c'est lui qui sert à vérifier les bulletins) et la liste des problèmes
+(que <code>tally</code> affiche et que l'audit transforme en ÉCHEC).</p>
+
+<h2>12.3 Phase 1 — Mise en place</h2>
+<!--CODE verivote/protocole.py generer_cle_electeur-->
+<!--CODE verivote/protocole.py setup-->
+<p>Dans l'ordre :</p>
+<ol>
+<li>création du DRBG de l'autorité (module de Blum généré, semence <code>os.urandom</code>) ;</li>
+<li><b>domaine</b> : premier sûr <i>p</i> = 2<i>q</i> + 1 et générateur <i>g</i> (étape la plus longue en production) ;</li>
+<li>clé DSA de l'autorité ;</li>
+<li><b>clé de dépouillement répartie</b> : chaque scrutateur tire <i>x<sub>j</sub></i>, <i>h</i> = ∏<i>h<sub>j</sub></i> — l'autorité ne connaît jamais <i>x</i> ;</li>
+<li>clé Rabin de l'archiviste ;</li>
+<li><code>election.json</code> (identifiant aléatoire de 8 octets tiré du DRBG), <b>signé</b> par l'autorité ; écriture des secrets dans <code>secrets/</code> ;</li>
+<li>pour chaque électeur : génération de sa clé DSA (en réalité faite par l'électeur chez lui) et <b>certification</b> ; écriture du registre ;</li>
+<li>bordereau vide.</li>
+</ol>
+<p>Chaque étape est chronométrée ; la fonction renvoie les mesures affichées par la CLI.</p>
+<!--CODE verivote/protocole.py keygen-->
+<p>Commande <code>keygen</code> : inscrit un électeur supplémentaire (clé générée avec un DRBG frais, puis certifiée et ajoutée au
+registre). Refuse un identifiant déjà inscrit.</p>
+
+<h2>12.4 Phases 2 et 3 — Vote et bordereau chaîné</h2>
+<!--CODE verivote/protocole.py creer_bulletin-->
+<p><b>Bulletin</b> pour <i>k</i> choix : <i>k</i> chiffrés ElGamal indépendants, <i>v<sub>j</sub></i> = 1 pour le choix retenu et 0 ailleurs
+(« <i>k</i> bulletins parallèles »). Le dépouillement donne alors directement le nombre de voix de chaque choix. Le bulletin contient
+<code>electeur</code>, <code>election</code> et <code>num</code> (position prévue dans le bordereau) et est signé par l'électeur, le
+champ <code>h</code> étant exclu de la signature puisqu'il est ajouté par le bordereau.</p>
+<div class="boite idee"><b class="t">Pourquoi signer <code>num</code> ? (anti-rejeu)</b>
+La politique est « seul le dernier bulletin valide de chaque électeur compte ». Sans <code>num</code> signé, un attaquant pourrait
+recopier un ancien bulletin (valide !) d'un électeur à la fin du bordereau et annuler ainsi son vote le plus récent. Avec
+<code>num</code> signé, la copie se retrouve à une position différente de celle signée : elle est exclue (« numéro incohérent »).
+De même <code>election</code> signé empêche de rejouer un bulletin d'une autre élection.</div>
+<!--CODE verivote/protocole.py h0-->
+<!--CODE verivote/protocole.py empreinte_ligne-->
+<p><b>Chaîne de hachage</b> : <i>h</i><sub>0</sub> = H("DEBUT" ‖ id) ancre la chaîne dans l'élection ; <i>h<sub>i</sub></i> = H(<i>h</i><sub><i>i</i>−1</sub> ‖ canon(ligne <i>i</i> sans <code>h</code>)).
+La ligne <i>i</i> stocke <i>h</i><sub><i>i</i>−1</sub> dans son champ <code>h</code> (« empreinte du bloc précédent », annexe A).
+L'empreinte de la dernière ligne, <code>h_board</code>, résume tout le bordereau : elle est signée dans le PV.</p>
+<svg viewBox="0 0 700 95" width="100%" xmlns="http://www.w3.org/2000/svg">
+ <defs><marker id="f3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+ <g font-size="10.5">
+ <rect x="5" y="25" width="95" height="40" rx="4" fill="#dff3e6" stroke="#1e8449"/><text x="52" y="42" text-anchor="middle">h₀ = H(DEBUT‖id)</text><text x="52" y="57" text-anchor="middle" font-size="9">ancre</text>
+ <rect x="130" y="15" width="150" height="60" rx="4" fill="#e4e9f3" stroke="#12306b"/><text x="205" y="32" text-anchor="middle">ligne 0</text><text x="205" y="47" text-anchor="middle" font-size="9">bulletin + sig</text><text x="205" y="62" text-anchor="middle" font-size="9">"h": h₀</text>
+ <rect x="310" y="15" width="150" height="60" rx="4" fill="#e4e9f3" stroke="#12306b"/><text x="385" y="32" text-anchor="middle">ligne 1</text><text x="385" y="47" text-anchor="middle" font-size="9">bulletin + sig</text><text x="385" y="62" text-anchor="middle" font-size="9">"h": h₁ = H(h₀ ‖ ligne 0)</text>
+ <rect x="490" y="15" width="150" height="60" rx="4" fill="#e4e9f3" stroke="#12306b"/><text x="565" y="32" text-anchor="middle">ligne 2</text><text x="565" y="47" text-anchor="middle" font-size="9">bulletin + sig</text><text x="565" y="62" text-anchor="middle" font-size="9">"h": h₂ = H(h₁ ‖ ligne 1)</text>
+ <line x1="100" y1="45" x2="128" y2="45" stroke="#333" marker-end="url(#f3)"/>
+ <line x1="280" y1="45" x2="308" y2="45" stroke="#333" marker-end="url(#f3)"/>
+ <line x1="460" y1="45" x2="488" y2="45" stroke="#333" marker-end="url(#f3)"/>
+ <line x1="640" y1="45" x2="668" y2="45" stroke="#333" marker-end="url(#f3)"/><text x="672" y="49">…</text>
+ <text x="5" y="90" font-size="9.5">Modifier la ligne i change h_{i+1} : la ligne i+1 ne « s'enchaîne » plus. Le reçu de l'électeur est h_{i+1}, l'empreinte de sa propre ligne.</text>
+ </g>
+</svg>
+<!--CODE verivote/protocole.py lire_lignes_board-->
+<!--CODE verivote/protocole.py verifier_chaine-->
+<p>Rejoue la chaîne depuis <i>h</i><sub>0</sub>. À chaque ligne : JSON lisible ? champ <code>h</code> présent ? <code>h</code> égal à l'empreinte
+recalculée de la ligne précédente ? Le premier écart produit un diagnostic exact : « chaîne rompue ligne <i>i</i> … soit la ligne <i>i</i>−1 a été
+modifiée ou supprimée, soit la ligne <i>i</i> a été déplacée ou insérée ». Renvoie les objets et l'empreinte finale.</p>
+<!--CODE verivote/protocole.py Bordereau-->
+<p>Le bordereau est un fichier à <b>ajout seul</b> (ouverture en mode <code>"ab"</code>, jamais de réécriture). À l'ouverture on rejoue
+toute la chaîne (on refuse d'ajouter à un bordereau corrompu) ; ensuite on garde seulement <code>h_courant</code> en mémoire, ce qui rend
+chaque ajout en O(1) (important pour 1000 électeurs). Choix important : <b>l'urne ne filtre rien</b>, elle publie tout ce qu'on lui donne ;
+c'est le dépouillement qui décide, de façon publique et rejouable, ce qui est compté (« tous les bulletins restent publiés »).
+<code>ajouter</code> renvoie le numéro de ligne et le <b>reçu</b> <i>h<sub>i</sub></i>, grâce auquel l'électeur peut vérifier que son bulletin
+figure bien dans le bordereau publié (vérifiabilité individuelle).</p>
+<!--CODE verivote/protocole.py vote-->
+<p>Commande <code>vote</code> : charge l'élection et les clés de l'électeur, vérifie le choix, ouvre le bordereau (dont le nombre de lignes
+donne <code>num</code>), crée et signe le bulletin avec un DRBG frais, le dépose et affiche le reçu.</p>
+
+<h2>12.5 Analyse des bulletins (partagée par le dépouillement et l'audit)</h2>
+<!--CONST verivote/protocole.py CHAMPS_BULLETIN-->
+<!--CODE verivote/protocole.py motif_rejet-->
+<p>Renvoie <code>None</code> si le bulletin est valide, sinon le <b>motif</b>. L'ordre des contrôles est fixé (format → élection → numéro →
+inscription → groupe → signature) pour que le motif soit déterministe et identique entre <code>tally</code> et <code>audit</code> :</p>
+<table>
+<tr><th>Contrôle</th><th>Attaque ou erreur détectée</th></tr>
+<tr><td>exactement les 7 champs, bons types</td><td>ligne malformée, champ ajouté/retiré, types piégés (chaîne au lieu d'entier, booléen)</td></tr>
+<tr><td><code>election</code> = id</td><td>bulletin rejoué depuis une autre élection</td></tr>
+<tr><td><code>num</code> = position</td><td>rejeu d'un bulletin valide, déplacement, suppression d'une ligne antérieure</td></tr>
+<tr><td>électeur certifié</td><td>personne non inscrite, faux certificat</td></tr>
+<tr><td>chaque <i>a<sub>j</sub></i>, <i>b<sub>j</sub></i> ∈ G<sub><i>q</i></sub></td><td>chiffré hors du groupe (−1, 0, valeur ≥ <i>p</i>…)</td></tr>
+<tr><td>signature DSA-GS</td><td>bulletin modifié après signature, signature forgée</td></tr>
+</table>
+<!--CODE verivote/protocole.py analyser_bordereau-->
+<p><b>Politique anti-doublon</b> : premier passage, on valide chaque ligne et on retient pour chaque électeur le numéro de son
+<b>dernier</b> bulletin valide (le dictionnaire <code>dernier</code> est écrasé à chaque nouveau bulletin valide) ; second passage, les
+bulletins valides qui ne sont pas le dernier de leur électeur sont exclus avec le motif « remplacé par le bulletin <i>j</i> ». La liste des
+exclusions est triée et publiée dans le PV. Cette politique permet à un électeur de changer d'avis (et limite la coercition : un électeur
+forcé de voter devant quelqu'un peut revoter plus tard).</p>
+<!--CODE verivote/protocole.py produit_homomorphe-->
+
+<h2>12.6 Phase 4 — Dépouillement</h2>
+<!--CODE verivote/protocole.py dechiffrement_partiel-->
+<p>Travail d'<b>un</b> scrutateur, qui ne voit que (<i>A<sub>j</sub></i>) : pour chaque choix, <i>d<sub>j</sub></i> = <i>A<sub>j</sub></i><sup><i>x<sub>i</sub></i></sup> et sa preuve
+de Chaum-Pedersen. En réalité chaque scrutateur exécute cette fonction sur sa machine avec sa part ; ici <code>tally</code> les appelle
+tour à tour.</p>
+<!--CODE verivote/protocole.py combiner-->
+<p>Combinaison : <i>c<sub>j</sub></i> = <i>B<sub>j</sub></i>·(∏<sub><i>i</i></sub> <i>d<sub>ij</sub></i>)<sup>−1</sup> = <i>g</i><sup><i>T<sub>j</sub></i></sup>, puis
+<i>T<sub>j</sub></i> par BSGS borné par <i>N</i> = nombre de bulletins retenus.</p>
+<!--CODE verivote/protocole.py tally-->
+<p>Enchaînement : registre (entrées valides), chaîne du bordereau (refus si rompue : on ne dépouille pas un bordereau corrompu),
+analyse et exclusions, produit homomorphe, déchiffrements partiels des <i>k</i> scrutateurs (chacun vérifie que sa clé correspond à
+l'élection), combinaison + BSGS, puis <b>PV</b> : <code>resultat.json</code> contient (<i>A</i>, <i>B</i>), les totaux <i>T</i>, la liste des bulletins
+retenus et des exclusions motivées, <code>h_board</code>, les déchiffrements partiels et les preuves ; il est <b>signé par l'autorité</b>
+(non-répudiation).</p>
+
+<h2>12.7 Phase 5 — Archivage</h2>
+<!--CODE verivote/protocole.py contenu_archive-->
+<!--CODE verivote/protocole.py cle_mac_archive-->
+<!--CODE verivote/protocole.py archive-->
+<p>Étapes : (1) contenu = JSON canonique {board.jsonl, resultat.json} ; (2) clé de session <i>K</i> (16 octets) et nonce (8 octets) tirés du
+<b>DRBG</b> ; (3) chiffrement AES-GS-CTR ; (4) <b>HMAC-GS</b> (bonus « mode authentifié ») sur nonce ‖ chiffré avec une clé dérivée
+<i>K</i><sub>mac</sub> = KDF(<i>K</i> ‖ étiquette) : on n'utilise jamais la même clé pour deux usages, et on applique <b>Encrypt-then-MAC</b>
+(on authentifie le chiffré, ce qui permet de rejeter une archive altérée avant même de la déchiffrer) ; (5) <code>archive.bin</code> = nonce ‖ chiffré ‖ tag ;
+(6) <i>K</i> est <b>enveloppée par Rabin-GS</b> sous la clé publique d'archive ; (7) <code>archivage.json</code> (empreinte et taille de l'archive,
+enveloppe, empreintes du bordereau et du PV archivés) est signé par l'autorité.</p>
+<!--CODE verivote/protocole.py ouvrir_archive-->
+<p>Côté archiviste : désenveloppe <i>K</i> avec la clé privée Rabin, vérifie le HMAC <b>avant</b> de déchiffrer (comparaison en temps constant),
+déchiffre et relit le JSON.</p>
+
+<!--SUITE-->

@@ -1,0 +1,143 @@
+<!-- =============================================================== -->
+<h1>5. Bloc 2 — AES-GS-128 (<code>libgs15.py</code>)</h1>
+
+<p>AES-GS-128 reprend la structure exacte de l'AES-128 (blocs et clés de 128 bits, 10 tournées) avec trois modifications :
+le corps GF(2<sup>8</sup>) est défini par 0x11D au lieu de 0x11B, la S-box est <i>S</i>(<i>x</i>) = rotl<sub>8</sub>(<i>x</i><sup>−1</sup>, 1) ⊕ 0x5A,
+et ShiftRows décale la ligne <i>i</i> de (<i>i</i> + 1) mod 4 positions (1, 2, 3, 0). Notre implémentation est une classe
+<b>paramétrée</b> : avec les paramètres standard, la même classe redonne l'AES officiel, ce qui permet de la valider sur le vecteur de
+test FIPS-197 (cf. tests).</p>
+
+<h2>5.1 Arithmétique dans GF(2<sup>8</sup>)</h2>
+<!--CONST libgs15.py POLY_GS,POLY_AES-->
+<p>Un octet <i>b</i><sub>7</sub>…<i>b</i><sub>0</sub> représente le polynôme Σ<i>b<sub>i</sub>x<sup>i</sup></i> à coefficients dans {0, 1}.
+L'addition est le XOR (coefficients modulo 2). La multiplication est le produit de polynômes réduit modulo
+<i>P</i>(<i>x</i>) = <i>x</i><sup>8</sup> + <i>x</i><sup>4</sup> + <i>x</i><sup>3</sup> + <i>x</i><sup>2</sup> + 1 (0x11D, polynôme irréductible) :
+on obtient un corps à 256 éléments.</p>
+<!--CODE libgs15.py gf_mult-->
+<p><b>Multiplication « du paysan russe ».</b> On écrit <i>b</i> = Σ<i>b<sub>i</sub></i>2<sup><i>i</i></sup> ; alors <i>a·b</i> = Σ<i>b<sub>i</sub></i>·(<i>a·x<sup>i</sup></i>).
+À chaque tour : si le bit courant de <i>b</i> vaut 1 on ajoute (XOR) la valeur courante de <i>a</i> ; puis on multiplie <i>a</i> par <i>x</i>
+(décalage à gauche). Si le degré 8 apparaît (bit 0x100), on le remplace grâce à <i>x</i><sup>8</sup> = <i>x</i><sup>4</sup> + <i>x</i><sup>3</sup> + <i>x</i><sup>2</sup> + 1,
+c'est-à-dire qu'on XOR avec 0x11D (ce qui efface aussi le bit 8).</p>
+<div class="boite ex"><b class="t">Test 1 du sujet</b>
+2 · 0x80 = <i>x</i> · <i>x</i><sup>7</sup> = <i>x</i><sup>8</sup> = 0x100 ⊕ 0x11D = <b>0x1D</b>.
+3 · 0x80 = (<i>x</i> + 1)·<i>x</i><sup>7</sup> = 0x1D ⊕ 0x80 = <b>0x9D</b>.
+2 · 0x53 = 0xA6 (pas de débordement car 0x53 &lt; 0x80).
+Inverse de 2 : on cherche <i>y</i> tel que <i>x·y</i> = 1. Comme <i>x</i><sup>8</sup> = <i>x</i><sup>4</sup>+<i>x</i><sup>3</sup>+<i>x</i><sup>2</sup>+1,
+on a <i>x</i>·(<i>x</i><sup>7</sup>+<i>x</i><sup>3</sup>+<i>x</i><sup>2</sup>+<i>x</i>) = <i>x</i><sup>8</sup>+<i>x</i><sup>4</sup>+<i>x</i><sup>3</sup>+<i>x</i><sup>2</sup> = 1,
+donc 2<sup>−1</sup> = 10001110<sub>2</sub> = <b>0x8E</b>.</div>
+<!--CODE libgs15.py gf_inverse-->
+<p>Le groupe multiplicatif GF(256)* a 255 éléments ; par Lagrange <i>a</i><sup>255</sup> = 1, donc <i>a</i><sup>−1</sup> = <i>a</i><sup>254</sup>,
+calculé par square-and-multiply (version droite → gauche : on lit les bits de poids faible d'abord en élevant la base au carré).
+Convention du sujet : 0<sup>−1</sup> := 0.</p>
+<!--CODE libgs15.py rotl8-->
+<p>Rotation circulaire d'un octet : les bits qui sortent à gauche rentrent à droite ; <code>&amp; 0xFF</code> garde 8 bits.</p>
+
+<h2>5.2 S-box</h2>
+<!--CODE libgs15.py sbox_gs-->
+<div class="boite ex"><b class="t">Test 2 du sujet</b>
+S(0) = rotl(0, 1) ⊕ 0x5A = <b>0x5A</b>. S(1) = rotl(1, 1) ⊕ 0x5A = 0x02 ⊕ 0x5A = <b>0x58</b>.
+S(2) = rotl(0x8E, 1) ⊕ 0x5A = 0x1D ⊕ 0x5A = <b>0x47</b> (0x8E = 10001110 → rotation → 00011101 = 0x1D).
+La table est une permutation de 0…255 : l'inversion est une bijection de GF(256) (avec 0 ↦ 0), la rotation et le XOR aussi ;
+le constructeur de la classe le vérifie.</div>
+<!--CODE libgs15.py sbox_aes_standard-->
+<p>S-box de l'AES officiel (inverse dans 0x11B puis transformation affine) : elle ne sert qu'à construire, dans les tests, une
+instance « AES standard » de notre classe pour la valider sur FIPS-197.</p>
+
+<h2>5.3 MixColumns et son inverse</h2>
+<!--CONST libgs15.py MATRICE_MIXCOLUMNS-->
+<!--CODE libgs15.py inverser_matrice_gf-->
+<p>Chaque colonne de l'état est multipliée par cette matrice à coefficients dans GF(2<sup>8</sup>). Pour le déchiffrement il faut la
+matrice inverse. Plutôt que de recopier les coefficients de l'AES (14, 11, 13, 9), valables <i>a priori</i> pour 0x11B, on la
+<b>recalcule</b> par pivot de Gauss-Jordan dans notre corps : on accole l'identité à droite, on ramène chaque pivot à 1 (multiplication
+par son inverse), on annule le reste de la colonne (en caractéristique 2, soustraire = XOR), et la partie droite devient l'inverse.
+Résultat : on retrouve 14, 11, 13, 9 aussi avec 0x11D. Ce n'est pas un hasard : dans la vérification <i>M·M</i><sup>−1</sup> = <i>I</i>,
+tous les produits (2·14, 3·11…) restent de degré &lt; 8, donc la réduction modulaire n'intervient jamais ; le test
+<code>test_mixcolumns_inverse</code> le confirme.</p>
+<!--CODE libgs15.py _xor_octets-->
+<p>Petit utilitaire : XOR octet à octet de deux chaînes (s'arrête à la plus courte, ce qui gère le dernier bloc partiel de CTR).</p>
+
+<h2>5.4 La classe <code>AES128</code></h2>
+<h3>Représentation de l'état</h3>
+<p>Le bloc de 16 octets est rangé dans une liste <code>s</code> de 16 entiers. Le sujet impose : l'octet <i>i</i> va en ligne <i>i</i> mod 4,
+colonne <i>i</i> // 4. Donc l'indice dans la liste vaut <b>ligne + 4 × colonne</b> : les 4 premiers octets forment la colonne 0,
+etc. Aucun réarrangement n'est nécessaire, le bloc d'entrée <i>est</i> l'état.</p>
+<pre class="sortie">          col 0  col 1  col 2  col 3
+ligne 0   s[0]   s[4]   s[8]   s[12]      ShiftRows GS : ligne 0 tournée de 1 vers la gauche
+ligne 1   s[1]   s[5]   s[9]   s[13]                     ligne 1 tournée de 2
+ligne 2   s[2]   s[6]   s[10]  s[14]                     ligne 2 tournée de 3
+ligne 3   s[3]   s[7]   s[11]  s[15]                     ligne 3 inchangée (0)</pre>
+<!--CODE libgs15.py AES128.__init__-->
+<p>Le constructeur précalcule tout ce qui ne dépend pas de la clé :</p>
+<ul>
+<li><b>S-box et S-box inverse</b> (tables de 256 entrées) + vérification que c'est une permutation ;</li>
+<li><b>Rcon</b> : Rcon[<i>i</i>] = <i>x<sup>i</sup></i> dans le corps, obtenu en multipliant par 2 à chaque fois. Avec 0x11D :
+01, 02, 04, 08, 10, 20, 40, 80, puis 0x80·2 = <b>0x1D</b>, puis 0x1D·2 = <b>0x3A</b> (Test 2). L'AES standard aurait 1B, 36 ;</li>
+<li><b>ShiftRows sous forme de permutation</b> : décaler la ligne <i>l</i> de <i>d</i> vers la gauche signifie que la nouvelle case
+(<i>l</i>, <i>c</i>) contient l'ancienne case (<i>l</i>, <i>c</i> + <i>d</i> mod 4). On stocke <code>PERM[l+4c] = l + 4((c+d) mod 4)</code>, et
+ShiftRows devient simplement <code>[s[i] for i in PERM]</code> ; <code>INV_PERM</code> est la permutation réciproque ;</li>
+<li><b>InvMixColumns</b> recalculée, et des <b>tables de multiplication</b> <code>MUL[c][x] = c·x</code> pour chaque coefficient utilisé :
+une multiplication dans le corps devient une lecture de tableau.</li>
+</ul>
+
+<h3>Cadencement de clé</h3>
+<!--CODE libgs15.py AES128.expansion_cle-->
+<p>Identique à l'AES-128 : la clé donne 4 mots de 4 octets <i>w</i><sub>0</sub>…<i>w</i><sub>3</sub>, puis pour <i>i</i> = 4…43,
+<i>w<sub>i</sub></i> = <i>w</i><sub><i>i</i>−4</sub> ⊕ temp, où temp = <i>w</i><sub><i>i</i>−1</sub>, sauf quand <i>i</i> est multiple de 4 :
+temp = SubWord(RotWord(<i>w</i><sub><i>i</i>−1</sub>)) ⊕ (Rcon[<i>i</i>/4 − 1], 0, 0, 0). RotWord fait tourner le mot d'un octet,
+SubWord applique la S-box (ici celle de GS) à chaque octet, Rcon casse les symétries entre tournées. La sous-clé de la tournée
+<i>t</i> est la concaténation <i>w</i><sub>4<i>t</i></sub>…<i>w</i><sub>4<i>t</i>+3</sub> : 4 mots = 4 colonnes, exactement le format de l'état.</p>
+
+<h3>MixColumns</h3>
+<!--CODE libgs15.py AES128._mix_columns-->
+<p>Produit de chaque colonne (<i>a</i><sub>0</sub>, <i>a</i><sub>1</sub>, <i>a</i><sub>2</sub>, <i>a</i><sub>3</sub>) par la matrice [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]] :
+<i>b</i><sub>0</sub> = 2<i>a</i><sub>0</sub> ⊕ 3<i>a</i><sub>1</sub> ⊕ <i>a</i><sub>2</sub> ⊕ <i>a</i><sub>3</sub>, etc. Le code est « déroulé » avec les
+tables <code>m2</code> et <code>m3</code> car c'est l'opération la plus coûteuse (9 fois par bloc) : c'est elle qui assure la
+<b>diffusion</b> (chaque octet de sortie dépend des 4 octets de la colonne).</p>
+<!--CODE libgs15.py AES128._inv_mix_columns-->
+<p>Même principe avec la matrice inverse, écrit de façon générique (double boucle) car il ne sert qu'au déchiffrement (bonus).</p>
+
+<h3>Chiffrement et déchiffrement d'un bloc</h3>
+<!--CODE libgs15.py AES128.chiffrer_bloc_sous_cles-->
+<p>Structure imposée : AddRoundKey(<i>K</i><sub>0</sub>) ; 9 tournées (SubBytes, ShiftRows, MixColumns, AddRoundKey) ;
+tournée finale sans MixColumns. La ligne <code>s = [self.SBOX[s[i]] for i in self.PERM]</code> fait SubBytes <b>et</b> ShiftRows d'un coup :
+ces deux opérations commutent (SubBytes agit octet par octet, ShiftRows ne fait que déplacer les octets), donc
+ShiftRows(SubBytes(<i>s</i>))[<i>i</i>] = SBOX[<i>s</i>[PERM[<i>i</i>]]]. AddRoundKey est un XOR avec la sous-clé.</p>
+<!--CODE libgs15.py AES128.dechiffrer_bloc_sous_cles-->
+<p><b>Déchiffrement complet (bonus)</b> : on défait les opérations dans l'ordre inverse. Chiffrement d'une tournée <i>t</i> :
+SB → SR → MC → ARK<sub><i>t</i></sub> ; donc déchiffrement : ARK<sub><i>t</i></sub> → InvMC → InvSR → InvSB. La boucle commence par
+ARK<sub>10</sub>, puis pour <i>t</i> = 9 … 0 : InvSR + InvSB (commutent aussi), ARK<sub><i>t</i></sub>, et InvMC sauf au dernier tour.
+On obtient bien ARK<sub>10</sub>, ISR/ISB, ARK<sub>9</sub>, IMC, …, ISR/ISB, ARK<sub>0</sub>.</p>
+<!--CODE libgs15.py AES128.chiffrer_bloc-->
+<!--CODE libgs15.py AES128.dechiffrer_bloc-->
+<p>Raccourcis qui calculent les sous-cles puis traitent un bloc. Les modes, eux, calculent les sous-clés <b>une seule fois</b> pour tous les blocs.</p>
+
+<h3>Modes opératoires</h3>
+<!--CODE libgs15.py AES128.ctr-->
+<p><b>Mode CTR (obligatoire).</b> Le bloc de flux numéro <i>i</i> est <i>E<sub>K</sub></i>(nonce<sub>8 octets</sub> ‖ <i>i</i><sub>64 bits big-endian</sub>) ;
+le chiffré est clair ⊕ flux. Propriétés à connaître : chiffrement = déchiffrement (même fonction), pas de bourrage (le dernier bloc
+est tronqué), seul le chiffrement par bloc est nécessaire (pas son inverse), blocs parallélisables. <b>Danger</b> : ne jamais réutiliser
+le couple (clé, nonce) — deux clairs chiffrés avec le même flux donnent <i>C</i><sub>1</sub> ⊕ <i>C</i><sub>2</sub> = <i>P</i><sub>1</sub> ⊕ <i>P</i><sub>2</sub>.
+Dans l'archive, clé et nonce sont tirés à neuf par le DRBG à chaque archivage. CTR n'apporte aucune intégrité : d'où l'ajout d'un HMAC.</p>
+<!--CODE libgs15.py AES128.ecb_chiffrer-->
+<p>ECB (chaque bloc chiffré indépendamment) est fourni uniquement pour la discussion : deux blocs clairs identiques donnent deux blocs
+chiffrés identiques, ce qui laisse voir la structure des données (l'exemple classique de l'image chiffrée en ECB).</p>
+<!--CODE libgs15.py AES128.cbc_chiffrer-->
+<!--CODE libgs15.py AES128.cbc_dechiffrer-->
+<p><b>Mode CBC (bonus)</b> : <i>C<sub>i</sub></i> = <i>E<sub>K</sub></i>(<i>P<sub>i</sub></i> ⊕ <i>C</i><sub><i>i</i>−1</sub>) avec <i>C</i><sub>−1</sub> = IV ;
+déchiffrement <i>P<sub>i</sub></i> = <i>D<sub>K</sub></i>(<i>C<sub>i</sub></i>) ⊕ <i>C</i><sub><i>i</i>−1</sub> (nécessite le déchiffrement de bloc). Le
+chaînage fait dépendre chaque bloc de tout ce qui précède. Bourrage PKCS#7 car la longueur doit être un multiple de 16.</p>
+<!--CODE libgs15.py bourrage_pkcs7-->
+<!--CODE libgs15.py retirer_bourrage_pkcs7-->
+<p>PKCS#7 : on ajoute <i>n</i> octets valant <i>n</i> (1 ≤ <i>n</i> ≤ 16 ; un bloc entier de 16 si déjà aligné, sinon on ne saurait pas
+distinguer bourrage et données). Au retrait, on vérifie que les <i>n</i> derniers octets valent tous <i>n</i>.</p>
+<!--CONST libgs15.py AES_GS-->
+<!--CODE libgs15.py aes_gs_ctr-->
+<p><code>AES_GS</code> est l'unique instance (tables calculées une seule fois au chargement du module) ; <code>aes_gs_ctr</code> est le
+raccourci utilisé par l'archivage.</p>
+<div class="boite oral"><b class="t">À savoir dire</b>
+« Pour valider notre AES-GS sans vecteur officiel, nous avons rendu la classe paramétrable : avec le polynôme 0x11B, la S-box FIPS
+et les décalages 0,1,2,3, elle redonne exactement le vecteur FIPS-197 <code>69c4e0d8…c55a</code>. Cela prouve que la structure
+(tournées, cadencement, MixColumns, ordre des octets) est juste ; les seules différences avec AES-GS sont alors les paramètres, eux-mêmes
+testés par les valeurs de contrôle S(0), S(1), S(2) et Rcon. »</div>
+
+<!--SUITE-->

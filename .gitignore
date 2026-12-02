@@ -1,0 +1,11 @@
+# Caches Python
+__pycache__/
+*.pyc
+
+# Elections generees par la CLI ou la simulation : contiennent des cles privees (secrets/, cles/)
+data/
+data_*/
+secrets/
+
+# Fichier intermediaire du generateur de documentation (le PDF, lui, est versionne)
+docs/Documentation_VeriVote.html

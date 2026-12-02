@@ -1,0 +1,153 @@
+<!-- =============================================================== -->
+<h1>8. Bloc 5 — ElGamal-GS homomorphe, BSGS, Chaum-Pedersen</h1>
+
+<h2>8.1 Le domaine public (<i>p</i>, <i>q</i>, <i>g</i>)</h2>
+<!--CODE libgs15.py Domaine-->
+<p>Un seul domaine pour toute l'application (ElGamal <b>et</b> DSA, comme l'impose le bloc 7). La classe précalcule aussi la taille en
+octets de <i>p</i> et <i>q</i>, utilisée pour encoder les entiers à longueur fixe (défi de Chaum-Pedersen, nonce DSA).</p>
+<!--CODE libgs15.py generer_generateur-->
+<p><b>Choix de <i>g</i></b> (« aléatoire, en réutilisant le DRBG ») : on tire <i>h</i> au hasard et on pose <i>g</i> = <i>h</i>² mod <i>p</i>.
+Un carré est dans G<sub><i>q</i></sub> ; comme <i>q</i> est premier, l'ordre de <i>g</i> divise <i>q</i> donc vaut 1 ou <i>q</i> ; il suffit
+d'exclure <i>g</i> = 1 (cas <i>h</i> = ±1). Il n'y a ainsi aucune exponentiation de test à faire.</p>
+<!--CODE libgs15.py generer_domaine-->
+<!--CODE libgs15.py verifier_domaine-->
+<p>Contrôle complet (utilisé par l'audit, qui ne fait confiance à personne) : <i>p</i> = 2<i>q</i> + 1, primalité de <i>p</i> et <i>q</i>
+(Miller–Rabin 20 bases), 1 &lt; <i>g</i> &lt; <i>p</i> et <i>g<sup>q</sup></i> ≡ 1, ce qui avec <i>g</i> ≠ 1 prouve que <i>g</i> est d'ordre <i>q</i>.</p>
+<!--CODE libgs15.py est_dans_sous_groupe-->
+<p><b>Test d'appartenance à G<sub><i>q</i></sub></b> : 1 ≤ <i>a</i> &lt; <i>p</i> et symbole de Legendre = 1 (critère d'Euler,
+cf. <code>jacobi</code>). Ce test est appliqué à <b>tout</b> élément de groupe reçu de l'extérieur : composantes des bulletins, clés
+publiques, éléments des preuves. Il protège contre les « chiffrés hors du groupe » : par exemple <i>a</i> = <i>p</i> − 1 = −1 est d'ordre 2 ;
+le produit homomorphe ne serait plus dans G<sub><i>q</i></sub> et le déchiffrement serait faussé ou ferait fuiter de l'information.</p>
+
+<h2>8.2 Clés, chiffrement, homomorphie, déchiffrement</h2>
+<!--CODE libgs15.py elgamal_generer_cles-->
+<!--CODE libgs15.py elgamal_chiffrer-->
+<p><b>ElGamal exponentiel</b> : (<i>a</i>, <i>b</i>) = (<i>g<sup>r</sup></i>, <i>g<sup>v</sup></i>·<i>h<sup>r</sup></i>) avec <i>r</i> ∈ [1, <i>q</i>−1] tiré
+par le DRBG (le paramètre <code>r</code> optionnel sert aux calculs à la main du Test 4). Le message est mis <b>en exposant</b> :
+c'est ce qui rend le schéma additivement homomorphe. L'aléa <i>r</i> rend le chiffrement <b>probabiliste</b> : deux votes OUI donnent
+deux chiffrés différents (sinon on reconnaîtrait les votes en comparant les chiffrés).</p>
+<!--CODE libgs15.py elgamal_produit-->
+<div class="formule">∏ <i>a<sub>i</sub></i> = <i>g</i><sup>Σ<i>r<sub>i</sub></i></sup> ,  ∏ <i>b<sub>i</sub></i> = <i>g</i><sup>Σ<i>v<sub>i</sub></i></sup> · <i>h</i><sup>Σ<i>r<sub>i</sub></i></sup></div>
+<p>Le produit (<i>A</i>, <i>B</i>) est donc un chiffré ElGamal valide de <i>T</i> = Σ<i>v<sub>i</sub></i> avec l'aléa <i>R</i> = Σ<i>r<sub>i</sub></i>.</p>
+<!--CODE libgs15.py elgamal_dechiffrer_exposant-->
+<p><i>B</i>·<i>A</i><sup>−<i>x</i></sup> = <i>g<sup>T</sup></i><i>h<sup>R</sup></i><i>g</i><sup>−<i>xR</i></sup> = <i>g<sup>T</sup></i> car <i>h</i> = <i>g<sup>x</sup></i>.
+Astuce : <i>A</i> étant d'ordre <i>q</i>, <i>A</i><sup>−<i>x</i></sup> = <i>A</i><sup><i>q</i>−<i>x</i></sup>, ce qui évite un calcul d'inverse.
+On obtient <i>g<sup>T</sup></i>, pas <i>T</i> : il reste un logarithme discret, facile parce que <i>T</i> est petit.</p>
+<div class="boite ex"><b class="t">Test 4 du sujet (p = 23, q = 11, g = 2, x = 3, h = 8)</b>
+v = 1, r = 4 : a = 2⁴ = 16 ; b = 2·8⁴ = 2·2 = 4 (8² = 64 ≡ 18, 18² = 324 ≡ 2). → (16, 4).<br>
+v = 1, r = 5 : a = 2⁵ = 32 ≡ 9 ; b = 2·8⁵ = 2·16 = 32 ≡ 9. → (9, 9).<br>
+Produit : A = 16·9 = 144 ≡ 6 ; B = 4·9 = 36 ≡ 13. Déchiffrement : A³ = 216 ≡ 9, 9⁻¹ ≡ 18 (9·18 = 162 = 7·23 + 1),
+B·A⁻³ = 13·18 = 234 ≡ 4 = 2². Donc T = 2 : c'est bien un chiffré de 1 + 1.</div>
+
+<h2>8.3 Baby-step / giant-step borné</h2>
+<!--CODE libgs15.py bsgs-->
+<p>On cherche <i>T</i> ∈ [0, <i>N</i>] avec <i>g<sup>T</sup></i> = <i>c</i>. On pose <i>m</i> = ⌈√(<i>N</i>+1)⌉ (calculé sans flottants par la
+boucle <code>while m*m &lt; borne+1</code>) et on écrit <i>T</i> = <i>im</i> + <i>j</i> avec 0 ≤ <i>j</i> &lt; <i>m</i>, 0 ≤ <i>i</i> &lt; <i>m</i>.
+Alors <i>g<sup>T</sup></i> = <i>c</i> ⇔ <i>c</i>·(<i>g</i><sup>−<i>m</i></sup>)<sup><i>i</i></sup> = <i>g<sup>j</sup></i>.</p>
+<ul><li><b>pas de bébé</b> : on stocke la table {<i>g<sup>j</sup></i> ↦ <i>j</i>} pour <i>j</i> &lt; <i>m</i> (dictionnaire Python = table de hachage, recherche en O(1)) ;</li>
+<li><b>pas de géant</b> : on part de γ = <i>c</i> et on multiplie par <i>g</i><sup>−<i>m</i></sup> à chaque pas ; dès que γ est dans la table,
+<i>T</i> = <i>im</i> + <i>j</i>. Comme <i>m</i>² ≥ <i>N</i> + 1, <i>m</i> pas de géant couvrent tout [0, <i>N</i>].</li>
+<li><b>échec propre</b> : si rien n'est trouvé (ou <i>T</i> &gt; <i>N</i>), on lève <code>ErreurGS</code> « chiffré non atteignable » — c'est ce qui
+arriverait si un bulletin chiffrait une valeur aberrante ou si un déchiffrement partiel était faux.</li></ul>
+<div class="boite ex"><b class="t">Test 5 : 2<sup>T</sup> ≡ 9 (mod 23) avec une table de 4 éléments</b>
+Borne N = 15 → m = 4. Table : {1:0, 2:1, 4:2, 8:3}. g⁻⁴ = 16⁻¹ ≡ 13 (16·13 = 208 = 9·23 + 1).
+i = 0 : γ = 9 ∉ table. i = 1 : γ = 9·13 = 117 ≡ 2 ∈ table, j = 1 → <b>T = 1·4 + 1 = 5</b>. Vérification : 2⁵ = 32 ≡ 9.</div>
+<div class="boite idee"><b class="t">Complexité (Test 8 d)</b>
+Temps et mémoire O(√<i>N</i>) au lieu de O(<i>N</i>) pour la force brute. Pour <i>N</i> = 10<sup>6</sup> bulletins : table de
+⌈√(10<sup>6</sup> + 1)⌉ = 1001 éléments et au plus 1001 pas de géant, soit ~2000 multiplications modulaires (quelques millisecondes)
+contre 10<sup>6</sup>. Mémoire : 1001 entiers de 1024 bits ≈ 128 Ko. Le log discret n'est facile ici <b>que</b> parce que l'exposant est
+petit ; pour un exposant quelconque de 1023 bits, BSGS demanderait 2<sup>512</sup> opérations.</div>
+
+<h2>8.4 Preuve de déchiffrement de Chaum–Pedersen (bonus) et clé répartie (bonus)</h2>
+<p><b>Clé répartie.</b> Chaque scrutateur <i>j</i> a une part <i>x<sub>j</sub></i> et publie <i>h<sub>j</sub></i> = <i>g<sup>x<sub>j</sub></sup></i> ;
+la clé de l'élection est <i>h</i> = ∏<i>h<sub>j</sub></i> = <i>g</i><sup>Σ<i>x<sub>j</sub></i></sup>. Personne ne connaît <i>x</i> = Σ<i>x<sub>j</sub></i>.
+Au dépouillement chaque scrutateur publie <i>d<sub>j</sub></i> = <i>A<sup>x<sub>j</sub></sup></i> ; alors ∏<i>d<sub>j</sub></i> = <i>A<sup>x</sup></i>
+et <i>g<sup>T</sup></i> = <i>B</i> / ∏<i>d<sub>j</sub></i>. Un scrutateur seul (ou même <i>k</i>−1 coalisés) ne peut déchiffrer aucun bulletin.</p>
+<p><b>Ce qu'on prouve</b> : que <i>d<sub>j</sub></i> est correct, c'est-à-dire log<sub><i>g</i></sub>(<i>h<sub>j</sub></i>) = log<sub><i>A</i></sub>(<i>d<sub>j</sub></i>),
+sans révéler <i>x<sub>j</sub></i>. Avec un seul scrutateur, <i>d</i> = <i>B</i>·<i>g</i><sup>−<i>T</i></sup> et on retrouve exactement la formule du
+sujet (<i>A<sup>z</sup></i> = <i>a</i><sub>2</sub>(<i>Bg</i><sup>−<i>T</i></sup>)<sup><i>c</i></sup>).</p>
+<!--CODE libgs15.py _defi_chaum_pedersen-->
+<p><b>Fiat–Shamir</b> : au lieu d'un vérificateur qui envoie un défi aléatoire, le défi est le haché de tout l'énoncé et de l'engagement,
+préfixé par une étiquette de domaine <code>"CP-GS15"</code> (évite de réutiliser un haché calculé pour un autre usage). Chaque entier
+est encodé sur la taille fixe de <i>p</i>, pour que la concaténation soit sans ambiguïté.</p>
+<!--CODE libgs15.py cp_prouver-->
+<!--CODE libgs15.py cp_verifier-->
+<p><b>Correction</b> : <i>g<sup>z</sup></i> = <i>g</i><sup><i>w</i>+<i>cx</i></sup> = <i>g<sup>w</sup></i>(<i>g<sup>x</sup></i>)<sup><i>c</i></sup> = <i>a</i><sub>1</sub><i>h<sub>x</sub><sup>c</sup></i>
+et <i>A<sup>z</sup></i> = <i>A<sup>w</sup></i>(<i>A<sup>x</sup></i>)<sup><i>c</i></sup> = <i>a</i><sub>2</sub><i>d<sup>c</sup></i>.
+<b>Robustesse</b> : si <i>d</i> ≠ <i>A<sup>x</sup></i>, un tricheur ne peut satisfaire les deux équations que pour un seul défi <i>c</i> ;
+comme <i>c</i> est un haché imprévisible de son engagement, sa probabilité de succès est ≈ 1/<i>q</i> par essai.
+<b>Divulgation nulle</b> : on peut fabriquer des transcriptions indiscernables sans <i>x</i> (choisir <i>z</i>, <i>c</i>, puis
+<i>a</i><sub>1</sub> = <i>g<sup>z</sup>h<sup>−c</sup></i>, <i>a</i><sub>2</sub> = <i>A<sup>z</sup>d<sup>−c</sup></i>), donc la preuve n'apprend rien sur <i>x</i>.
+Le vérificateur contrôle aussi que tous les éléments sont dans G<sub><i>q</i></sub> et que 0 ≤ <i>z</i> &lt; <i>q</i>.</p>
+
+<!-- =============================================================== -->
+<h1>9. Bloc 6 — Rabin-GS (transport de clé)</h1>
+<!--CODE libgs15.py rabin_generer_cles-->
+<p>Clé : <i>n</i> = <i>pq</i> public, (<i>p</i>, <i>q</i>) secrets, <i>p</i> ≡ <i>q</i> ≡ 3 (mod 4) — même génération qu'un entier de Blum.
+Production : 512 bits chacun (<i>n</i> de 1024 bits) ; démo : <i>n</i> de 256 bits.</p>
+<!--CODE libgs15.py rabin_racines-->
+<p><b>Racine carrée modulo un premier <i>p</i> ≡ 3 (mod 4).</b> Si <i>c</i> est un carré, le critère d'Euler donne
+<i>c</i><sup>(<i>p</i>−1)/2</sup> = 1, donc (<i>c</i><sup>(<i>p</i>+1)/4</sup>)² = <i>c</i><sup>(<i>p</i>+1)/2</sup> = <i>c</i>·<i>c</i><sup>(<i>p</i>−1)/2</sup> = <i>c</i>.
+L'exposant (<i>p</i>+1)/4 n'est entier que si <i>p</i> ≡ 3 (mod 4) : c'est la raison de cette condition.</p>
+<p><b>Recombinaison par le théorème des restes chinois.</b> Avec Bézout <i>y<sub>p</sub>p</i> + <i>y<sub>q</sub>q</i> = 1 : le nombre
+<i>r</i><sub>1</sub> = <i>y<sub>p</sub>p·m<sub>q</sub></i> + <i>y<sub>q</sub>q·m<sub>p</sub></i> vérifie <i>r</i><sub>1</sub> ≡ <i>m<sub>p</sub></i> (mod <i>p</i>) (car
+<i>y<sub>q</sub>q</i> ≡ 1 mod <i>p</i>) et <i>r</i><sub>1</sub> ≡ <i>m<sub>q</sub></i> (mod <i>q</i>). En changeant les signes on obtient les 4
+combinaisons (±<i>m<sub>p</sub></i>, ±<i>m<sub>q</sub></i>) : <i>r</i><sub>1</sub>, <i>n</i> − <i>r</i><sub>1</sub>,
+<i>r</i><sub>3</sub> = <i>y<sub>p</sub>p·m<sub>q</sub></i> − <i>y<sub>q</sub>q·m<sub>p</sub></i>, <i>n</i> − <i>r</i><sub>3</sub>.</p>
+<div class="boite ex"><b class="t">Test 7 du sujet : p = 7, q = 11, m = 20</b>
+c = 20² mod 77 = 400 − 385 = <b>15</b>. m<sub>p</sub> = 15<sup>2</sup> mod 7 = 1² = 1 ; m<sub>q</sub> = 15<sup>3</sup> mod 11 = 4³ = 64 ≡ 9.
+Bézout : 7·(−3) + 11·2 = 1. r<sub>1</sub> = (−3)·7·9 + 2·11·1 = −189 + 22 = −167 ≡ <b>64</b> ; n − r<sub>1</sub> = <b>13</b> ;
+r<sub>3</sub> = −189 − 22 = −211 ≡ <b>20</b> ; n − r<sub>3</sub> = <b>57</b>. Les 4 racines sont {13, 20, 57, 64} et on retrouve m = 20.
+Vérification : 64² = 4096 = 53·77 + 15.</div>
+<!--CONST libgs15.py REDONDANCE_RABIN-->
+<!--CODE libgs15.py rabin_envelopper-->
+<p><b>Enveloppe</b> : <i>M</i> = 0xB7 × 8 ‖ <i>K</i> (24 octets = 192 bits) et <i>c</i> = <i>M</i>² mod <i>n</i>. On exige <i>M</i> &lt; <i>n</i>.</p>
+<!--CODE libgs15.py rabin_ouvrir-->
+<p><b>Ouverture</b> : le déchiffrement de Rabin donne 4 candidats ; la <b>redondance de 64 bits</b> permet de choisir le bon : on garde
+l'unique racine &lt; 2<sup>192</sup> dont les 8 octets de tête valent 0xB7. Une mauvaise racine est un nombre « quelconque » modulo <i>n</i> :
+la probabilité qu'elle présente ce motif est ≈ 2<sup>−64</sup>. Si aucune (ou plusieurs) racine ne convient → échec. Le code vérifie aussi
+que chaque racine élevée au carré redonne <i>c</i> (sinon <i>c</i> n'était pas un carré : enveloppe forgée).</p>
+<div class="boite idee"><b class="t">Sécurité de Rabin</b> Calculer des racines carrées modulo <i>n</i> est <b>équivalent à factoriser</b> <i>n</i> :
+avec un oracle de racines, on tire <i>m</i>, on demande une racine <i>m'</i> de <i>m</i>² ; avec probabilité 1/2, <i>m'</i> ≠ ±<i>m</i> et
+pgcd(<i>m</i> − <i>m'</i>, <i>n</i>) est un facteur. C'est aussi pourquoi un oracle de déchiffrement « brut » est dangereux ; la redondance
+fait que l'ouverture ne renvoie jamais une racine arbitraire. Limite importante en production : voir l'attaque 5 (<i>M</i>² &lt; <i>n</i>).</div>
+
+<!-- =============================================================== -->
+<h1>10. Bloc 7 — DSA-GS (signature à nonce déterministe)</h1>
+<!--CODE libgs15.py dsa_generer_cles-->
+<!--CODE libgs15.py dsa_hacher-->
+<p><i>e</i> = H(<i>m</i>) mod <i>q</i> ; H fait 128 bits, <i>q</i> 127 bits (démo) ou 1023 bits (production).</p>
+<!--CODE libgs15.py dsa_nonce-->
+<p><b>Nonce déterministe</b> (spécificité de DSA-GS, dans l'esprit de la RFC 6979) :
+<i>k</i> = kdf(<i>x</i><sub>octets</sub> ‖ H(<i>m</i>) ‖ compteur<sub>32</sub>, <i>L</i>) mod (<i>q</i> − 1) + 1. Le « mod (<i>q</i>−1) + 1 » place <i>k</i> dans
+[1, <i>q</i>−1]. Choix d'implémentation : <i>L</i> = taille(<i>q</i>) + 8 octets, soit 64 bits de plus que <i>q</i> : le biais du modulo
+devient ≤ 2<sup>−64</sup> (un biais sur les nonces est exploitable par réseaux). <i>x</i> est encodé sur la taille fixe de <i>q</i>.</p>
+<!--CODE libgs15.py dsa_signer_avec_k-->
+<p>Signature « bas niveau » avec un <i>k</i> imposé : <i>r</i> = (<i>g<sup>k</sup></i> mod <i>p</i>) mod <i>q</i>, <i>s</i> = <i>k</i><sup>−1</sup>(<i>e</i> + <i>xr</i>) mod <i>q</i>.
+Elle n'est utilisée que par les tests à la main et le laboratoire L1 (pour produire volontairement deux signatures avec le même <i>k</i>).</p>
+<!--CODE libgs15.py dsa_signer-->
+<p>Boucle de rejet du sujet : si pgcd(<i>k</i>, <i>q</i>) ≠ 1 (impossible ici car <i>q</i> est premier et 1 ≤ <i>k</i> &lt; <i>q</i>, mais le test
+est gardé par conformité) ou si <i>r</i> ou <i>s</i> est nul (probabilité ≈ 2/<i>q</i>), on incrémente le compteur et on recalcule <i>k</i>.
+Conséquences : signer deux fois le même message donne la <b>même</b> signature ; deux messages différents ont des <i>k</i> différents
+(sauf collision de H) ; et la signature ne dépend d'aucune source d'aléa au moment de signer.</p>
+<!--CODE libgs15.py dsa_verifier_e-->
+<p><b>Vérification.</b> On rejette d'abord tout ce qui est mal formé (types, 0 &lt; <i>r</i>, <i>s</i> &lt; <i>q</i>, <i>y</i> ∈ G<sub><i>q</i></sub>) : sans le test
+<i>r</i>, <i>s</i> ≠ 0, des signatures dégénérées pourraient passer. Puis <i>w</i> = <i>s</i><sup>−1</sup>, <i>u</i><sub>1</sub> = <i>ew</i>, <i>u</i><sub>2</sub> = <i>rw</i>,
+<i>v</i> = (<i>g</i><sup><i>u</i>1</sup><i>y</i><sup><i>u</i>2</sup> mod <i>p</i>) mod <i>q</i>, valide ssi <i>v</i> = <i>r</i>.</p>
+<p><b>Pourquoi ça marche</b> : <i>u</i><sub>1</sub> + <i>xu</i><sub>2</sub> = (<i>e</i> + <i>xr</i>)<i>s</i><sup>−1</sup> = (<i>e</i> + <i>xr</i>)·<i>k</i>(<i>e</i> + <i>xr</i>)<sup>−1</sup> = <i>k</i> (mod <i>q</i>),
+donc <i>g</i><sup><i>u</i>1</sup><i>y</i><sup><i>u</i>2</sup> = <i>g</i><sup><i>u</i>1+<i>xu</i>2</sup> = <i>g<sup>k</sup></i> et <i>v</i> = <i>r</i>.</p>
+<!--CODE libgs15.py dsa_verifier-->
+<div class="boite ex"><b class="t">Test 6 du sujet (p = 23, q = 11, g = 2, x = 3, y = 8)</b>
+e = 7, k = 5 : r = (2⁵ mod 23) mod 11 = 9 mod 11 = <b>9</b> ; 5⁻¹ mod 11 = 9 (45 = 4·11 + 1) ; s = 9·(7 + 3·9) = 9·34 ≡ 9·1 = <b>9</b>.
+Vérification : w = 9⁻¹ = 5 ; u₁ = 7·5 = 35 ≡ 2 ; u₂ = 9·5 = 45 ≡ 1 ; v = (2²·8¹ mod 23) mod 11 = 32 mod 23 = 9 = r ✓.<br>
+e' = 8, même k : r = 9 ; s' = 9·(8 + 27) = 9·35 ≡ 9·2 = 18 ≡ <b>7</b>.<br>
+Attaque L1 : k = (e − e')/(s − s') = (−1)/2 ≡ 10·6 = 60 ≡ <b>5</b> (2⁻¹ = 6) ; x = (s·k − e)/r = (45 − 7)/9 = 38·9⁻¹ ≡ 5·5 = 25 ≡ <b>3</b>.
+Vérification : 2³ = 8 = y.</div>
+<div class="boite attention"><b class="t">Pourquoi k est critique (Test 8 c)</b>
+Dans <i>s</i> = <i>k</i><sup>−1</sup>(<i>e</i> + <i>xr</i>), les seules inconnues pour un observateur sont <i>k</i> et <i>x</i>, liées par une équation
+<b>linéaire</b>. (1) Si <i>k</i> fuit pour une seule signature : <i>x</i> = (<i>sk</i> − <i>e</i>)·<i>r</i><sup>−1</sup>. (2) Si <i>k</i> est réutilisé
+pour deux messages : deux équations, deux inconnues → attaque L1 (affaire de la PlayStation 3 en 2010, ECDSA avec <i>k</i> constant).
+(3) Si <i>k</i> est seulement biaisé (quelques bits connus ou prévisibles sur beaucoup de signatures), le problème du « nombre caché »
+se résout par réduction de réseaux. Le nonce déterministe supprime le besoin d'un bon aléa au moment de signer.</div>
+
+<!--SUITE-->

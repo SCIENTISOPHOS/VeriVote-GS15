@@ -1,0 +1,143 @@
+<!-- =============================================================== -->
+<h1>4. Bloc 1 — Arithmétique de base (<code>libgs15.py</code>)</h1>
+
+<h2>4.1 En-tête du module et erreur dédiée</h2>
+<p>Le module n'importe que <code>os</code> (pour <code>os.urandom</code>, source d'entropie du système) et <code>random</code>,
+autorisé par le sujet <b>uniquement pour la recherche de nombres premiers</b>. On utilise <code>random.SystemRandom()</code>, qui puise
+lui aussi dans <code>os.urandom</code> : les candidats premiers ne sont donc pas prévisibles (contrairement au Mersenne Twister
+par défaut de <code>random</code>, dont l'état se reconstruit à partir de 624 sorties).</p>
+<!--CONST libgs15.py _ALEA_PREMIERS-->
+<!--CODE libgs15.py ErreurGS-->
+<p><code>ErreurGS</code> est l'unique exception levée par la bibliothèque : entrée invalide, élément non inversible, chiffré non
+atteignable, enveloppe Rabin invalide… L'application l'attrape pour afficher un diagnostic propre au lieu de planter.</p>
+
+<h2>4.2 Conversions entier ↔ octets</h2>
+<p>Les algorithmes travaillent tantôt sur des octets (AES, hachage), tantôt sur des entiers (ElGamal, DSA, Rabin). La convention
+choisie, utilisée partout, est le <b>big-endian</b> (octet de poids fort en premier), comme dans les normes cryptographiques.</p>
+<!--CODE libgs15.py taille_octets-->
+<p><code>bit_length()</code> donne le nombre de bits ; <code>(bits + 7) // 8</code> arrondit au nombre d'octets supérieur ; <code>max(1, …)</code>
+garantit que 0 s'écrit sur un octet.</p>
+<!--CODE libgs15.py entier_vers_octets-->
+<p>On remplit le tableau <b>de droite à gauche</b> : à chaque tour, <code>n &amp; 0xFF</code> extrait l'octet de poids faible et
+<code>n &gt;&gt;= 8</code> le retire. Le test <code>n &gt;&gt; (8*longueur)</code> détecte un entier trop grand pour la longueur imposée
+(sinon on tronquerait silencieusement — source classique de bugs). Exemple : <code>entier_vers_octets(258, 4)</code> =
+<code>00 00 01 02</code>.</p>
+<!--CODE libgs15.py octets_vers_entier-->
+<p>Opération inverse : on décale l'accumulateur de 8 bits et on ajoute l'octet suivant (lecture de gauche à droite = big-endian).</p>
+
+<h2>4.3 PGCD, Bézout, inverse modulaire</h2>
+<!--CODE libgs15.py pgcd-->
+<p>Euclide : pgcd(<i>a</i>, <i>b</i>) = pgcd(<i>b</i>, <i>a</i> mod <i>b</i>), jusqu'à reste nul.</p>
+<!--CODE libgs15.py bezout-->
+<p><b>Euclide étendu.</b> On maintient deux lignes (<i>r</i><sub>0</sub>, <i>u</i><sub>0</sub>, <i>v</i><sub>0</sub>) et
+(<i>r</i><sub>1</sub>, <i>u</i><sub>1</sub>, <i>v</i><sub>1</sub>) avec l'invariant <i>a·u + b·v = r</i>. Au départ (a, 1, 0) et (b, 0, 1)
+le vérifient trivialement. Chaque tour remplace la seconde ligne par « ligne 0 − quotient × ligne 1 » : l'invariant est conservé
+(combinaison linéaire) et <i>r</i> suit exactement les restes d'Euclide. Quand <i>r</i><sub>1</sub> = 0, <i>r</i><sub>0</sub> est le
+pgcd et (<i>u</i><sub>0</sub>, <i>v</i><sub>0</sub>) les coefficients.</p>
+<div class="boite ex"><b class="t">Exemple (utilisé au Test 7) : bezout(7, 11)</b>
+<table style="width:auto"><tr><th>quotient</th><th>r</th><th>u</th><th>v</th></tr>
+<tr><td>—</td><td>7</td><td>1</td><td>0</td></tr><tr><td>—</td><td>11</td><td>0</td><td>1</td></tr>
+<tr><td>0</td><td>7</td><td>1</td><td>0</td></tr><tr><td>1</td><td>4</td><td>−1</td><td>1</td></tr>
+<tr><td>1</td><td>3</td><td>2</td><td>−1</td></tr><tr><td>1</td><td>1</td><td>−3</td><td>2</td></tr>
+<tr><td>3</td><td>0</td><td>…</td><td>…</td></tr></table>
+Résultat (1, −3, 2) : 7 × (−3) + 11 × 2 = 1, exactement la relation donnée dans le sujet.</div>
+<!--CODE libgs15.py inverse_mod-->
+<p>Si <i>a·u + n·v</i> = 1 alors <i>a·u</i> ≡ 1 (mod <i>n</i>) : <i>u</i> mod <i>n</i> est l'inverse. Si le pgcd vaut autre chose que 1,
+l'inverse n'existe pas et on lève une erreur. Exemple : inverse de 3 modulo 11 = 4 (3 × 4 = 12 ≡ 1).</p>
+
+<h2>4.4 Exponentiation modulaire rapide</h2>
+<!--CODE libgs15.py puissance_mod-->
+<p><b>Square-and-multiply, de gauche à droite.</b> On parcourt les bits de l'exposant du poids fort au poids faible. Si
+<i>R</i> = <i>a<sup>e'</sup></i> pour le préfixe <i>e'</i> déjà lu, lire un bit <i>β</i> transforme le préfixe en 2<i>e'</i> + <i>β</i> :
+on élève donc <i>R</i> au carré (×2 dans l'exposant) puis on multiplie par <i>a</i> si <i>β</i> = 1. Coût : log<sub>2</sub>(<i>e</i>)
+carrés et au plus autant de multiplications, au lieu de <i>e</i> multiplications naïves (impossible pour <i>e</i> ≈ 2<sup>1024</sup>).
+Un exposant négatif est ramené à un positif via l'inverse.</p>
+<div class="boite ex"><b class="t">Exemple : 2<sup>55</sup> mod 221 (Test 3)</b> 55 = 110111<sub>2</sub>. R : 1 → (bit 1) 2 → (bit 1) 2²·2 = 8 →
+(bit 0) 64 → (bit 1) 64²·2 mod 221 = 15 → (bit 1) 15²·2 mod 221 = 8 → (bit 1) 8²·2 = 128. Donc 2<sup>55</sup> ≡ 128 (mod 221).</div>
+<!--CONST libgs15.py UTILISER_POW_NATIF-->
+<!--CODE libgs15.py expmod-->
+<p>Le sujet autorise <code>pow(a, e, n)</code> <b>après</b> avoir implémenté et testé notre propre algorithme. Le test
+<code>test_conforme_a_pow</code> compare <code>puissance_mod</code> et <code>pow</code> sur 200 triplets aléatoires de 256 bits ; ensuite,
+<code>expmod</code> (utilisée dans tout le projet) délègue à <code>pow</code>, écrit en C, environ 20 fois plus rapide — indispensable
+en mode production (1024 bits). Mettre <code>UTILISER_POW_NATIF = False</code> fait tourner tout le projet sur notre propre algorithme.</p>
+
+<h2>4.5 Test de primalité de Miller–Rabin</h2>
+<!--CODE libgs15.py crible_eratosthene-->
+<p>Crible d'Ératosthène : on barre les multiples de chaque premier <i>i</i> à partir de <i>i</i>² (les plus petits sont déjà barrés).
+L'affectation par tranche <code>est_premier[i*i::i] = …</code> barre tous les multiples d'un coup.</p>
+<!--CONST libgs15.py PETITS_PREMIERS,PREMIERS_CRIBLE,BASES_DETERMINISTES,NB_BASES_MR-->
+<!--CODE libgs15.py miller_rabin-->
+<p><b>Théorie.</b> Si <i>n</i> est premier, Z/<i>n</i>Z est un corps, donc <i>x</i>² ≡ 1 n'a que les racines ±1. Écrivons
+<i>n</i> − 1 = 2<sup><i>s</i></sup>·<i>d</i>, <i>d</i> impair. Par Fermat, <i>a</i><sup><i>n</i>−1</sup> ≡ 1 ; en prenant successivement
+les racines carrées de ce 1, la suite <i>a<sup>d</sup></i>, <i>a</i><sup>2<i>d</i></sup>, …, <i>a</i><sup>2<sup>s</sup><i>d</i></sup>
+doit soit commencer par 1, soit contenir −1 juste avant le premier 1. Une base <i>a</i> pour laquelle ce n'est pas le cas est un
+<b>témoin</b> : <i>n</i> est composé <b>à coup sûr</b>. Si <i>n</i> est composé, au moins 3/4 des bases sont témoins, donc
+<i>t</i> bases aléatoires laissent passer un composé avec probabilité ≤ 4<sup>−<i>t</i></sup>.</p>
+<p><b>Lecture du code.</b> La boucle <code>while d % 2 == 0</code> calcule <i>s</i> et <i>d</i>. Pour chaque base : on calcule
+<i>x</i> = <i>a<sup>d</sup></i> ; si <i>x</i> = ±1 la base ne prouve rien ; sinon on élève au carré au plus <i>s</i> − 1 fois en
+cherchant −1. La construction Python <code>for … else</code> exécute le <code>else</code> seulement si la boucle n'a pas été interrompue
+par <code>break</code>, c'est-à-dire si −1 n'a jamais été rencontré : <i>a</i> est un témoin, on renvoie <code>False</code>.
+Les bases 0, 1, <i>n</i>−1 sont ignorées car elles passent toujours.</p>
+<p>Les deux signatures demandées par le sujet (<code>miller_rabin(n, bases)</code> et <code>miller_rabin(n)</code>) sont réunies
+grâce au paramètre optionnel <code>bases=None</code>.</p>
+<!--CODE libgs15.py _miller_rabin_defaut-->
+<p>Version « nombre de bases codé en dur » : division par les 303 premiers &lt; 2000 (élimine instantanément la grande majorité des
+candidats), puis Miller–Rabin avec <b>20 bases</b> : les 12 premiers nombres premiers (ensemble connu pour rendre le test
+<b>déterministe</b> pour <i>n</i> &lt; 3,3·10<sup>24</sup>) complétés par 8 bases aléatoires. Erreur ≤ 4<sup>−20</sup> ≈ 10<sup>−12</sup>
+dans le pire cas, bien moins en pratique.</p>
+<div class="boite ex"><b class="t">Test 3 du sujet</b>
+221 − 1 = 2²·55. 2<sup>55</sup> mod 221 = 128 ≠ ±1 ; 128² mod 221 = 30 ≠ −1 ; plus de carré possible → 2 est un témoin, 221 = 13 × 17
+est composé. Pour 2047 = 23 × 89 : 2046 = 2 · 1023 et 2<sup>1023</sup> = (2<sup>11</sup>)<sup>93</sup> = 2048<sup>93</sup> ≡ 1 (mod 2047) :
+la base 2 ne détecte rien (2047 est un <b>pseudo-premier fort</b> en base 2), mais la base 3 est un témoin. D'où l'intérêt de
+<b>multiplier les bases</b> : aucun composé n'est pseudo-premier fort pour toutes les bases, et chaque base indépendante divise
+la probabilité d'erreur par au moins 4.</div>
+
+<h2>4.6 Génération de nombres premiers</h2>
+<!--CODE libgs15.py generer_premier-->
+<p>On tire <code>bits</code> bits aléatoires, on force le bit de poids fort (taille exacte) et le bit de poids faible (impair). Pour
+un premier de Blum (<i>p</i> ≡ 3 mod 4, utilisé par Rabin et BBS) on force les deux bits faibles à 11. On recommence jusqu'à ce que
+Miller–Rabin accepte. Par le théorème des nombres premiers, un entier impair de 512 bits est premier avec probabilité ≈ 2/ln(2<sup>512</sup>)
+≈ 1/177 : quelques centaines d'essais suffisent.</p>
+<!--CONST libgs15.py TAILLE_FENETRE_CRIBLE-->
+<!--CODE libgs15.py generer_premier_sur-->
+<p><b>Premier sûr</b> : <i>p</i> = 2<i>q</i> + 1 avec <i>p</i> et <i>q</i> premiers. Il faut que <b>deux</b> nombres soient premiers
+simultanément : probabilité ≈ 1/(ln <i>q</i>)², soit des centaines de milliers de candidats pour 1024 bits. Tester chacun par
+Miller–Rabin serait trop lent ; on utilise un <b>crible par fenêtre</b> :</p>
+<ul>
+<li>on tire un point de départ <i>q</i><sub>0</sub> impair et on considère les candidats <i>q</i> = <i>q</i><sub>0</sub> + 2<i>k</i>,
+<i>k</i> = 0 … 65535 (tableau <code>crible</code>, 1 = encore candidat) ;</li>
+<li>pour chaque petit premier <i>s</i> &lt; 50000 : <i>q</i> ≡ 0 (mod <i>s</i>) ⇔ <i>r</i> + 2<i>k</i> ≡ 0 ⇔ <i>k</i> ≡ −<i>r</i>·2<sup>−1</sup>
+(mod <i>s</i>), où <i>r</i> = <i>q</i><sub>0</sub> mod <i>s</i>. Tous les <i>k</i> de cette classe sont barrés d'un coup
+(<code>crible[k1::s] = …</code>) ;</li>
+<li>de même <i>p</i> = 2<i>q</i> + 1 = 2<i>r</i> + 4<i>k</i> + 1 ≡ 0 ⇔ <i>k</i> ≡ −(2<i>r</i> + 1)·4<sup>−1</sup> (mod <i>s</i>) ;
+l'inverse de 2 modulo <i>s</i> impair est (<i>s</i> + 1)/2, celui de 4 est son carré ;</li>
+<li>les survivants passent d'abord un Miller–Rabin rapide en base 2 sur <i>q</i>, puis sur <i>p</i>, et seulement à la fin le test complet
+sur les deux (filtre en entonnoir : on ne paie le test coûteux que pour les très rares candidats prometteurs).</li>
+</ul>
+<p>Mesures (1024 bits) : crible jusqu'à 2000 et fenêtre 4096 → 29 s en moyenne ; crible jusqu'à 50000 et fenêtre 65536 → environ 6 s
+en moyenne, avec une forte variance (de 0,6 s à 15 s : le nombre de candidats à examiner suit une loi géométrique).
+Pour les petites tailles (≤ 17 bits) on fait une recherche directe, le crible risquant d'éliminer <i>q</i> = <i>s</i> lui-même.</p>
+<div class="boite idee"><b class="t">Pourquoi un premier sûr ? (Test 8 a)</b>
+Le groupe Z<sub><i>p</i></sub>* a pour ordre <i>p</i> − 1 = 2<i>q</i>. Ses seuls sous-groupes ont pour ordre 1, 2, <i>q</i>, 2<i>q</i>.
+On travaille dans le sous-groupe G<sub><i>q</i></sub> d'ordre <b>premier</b> <i>q</i> (les carrés). Conséquences : (1) tout élément ≠ 1 de
+G<sub><i>q</i></sub> est générateur, donc trouver <i>g</i> est trivial ; (2) Pohlig–Hellman, qui ramène le log discret aux petits facteurs
+de l'ordre, ne gagne rien (le seul facteur est <i>q</i>, énorme) ; (3) les exposants vivent dans Z/<i>q</i>Z qui est un <b>corps</b>,
+donc on peut inverser <i>k</i> dans DSA et calculer les réponses de Chaum-Pedersen ; (4) le test d'appartenance au groupe est simple
+(symbole de Legendre), ce qui empêche les attaques par petits sous-groupes (envoi d'un élément d'ordre 2 comme −1).</div>
+
+<h2>4.7 Symbole de Jacobi</h2>
+<!--CODE libgs15.py jacobi-->
+<p>Pour <i>p</i> premier, le symbole de Legendre (<i>a</i>/<i>p</i>) vaut 1 si <i>a</i> est un carré non nul modulo <i>p</i>, −1 sinon.
+Le critère d'Euler donne (<i>a</i>/<i>p</i>) ≡ <i>a</i><sup>(<i>p</i>−1)/2</sup> = <i>a<sup>q</sup></i> (mod <i>p</i>) : c'est exactement le test
+« <i>a</i> ∈ G<sub><i>q</i></sub> ». Au lieu de calculer une exponentiation de 1024 bits, on calcule le symbole de Jacobi par la
+<b>loi de réciprocité quadratique</b>, en un nombre d'étapes comparable à un pgcd :</p>
+<ul>
+<li>on extrait les facteurs 2 : (2/<i>n</i>) = −1 ssi <i>n</i> ≡ 3 ou 5 (mod 8) ;</li>
+<li>on échange <i>a</i> et <i>n</i> (réciprocité) : le signe change ssi <i>a</i> ≡ <i>n</i> ≡ 3 (mod 4) ;</li>
+<li>on réduit <i>a</i> modulo le nouveau <i>n</i>, et on recommence jusqu'à <i>a</i> = 0 ; si on termine avec <i>n</i> = 1 le symbole
+vaut le signe accumulé, sinon pgcd(<i>a</i>, <i>n</i>) &gt; 1 et il vaut 0.</li>
+</ul>
+<p>Ce test est utilisé pour vérifier chaque composante de chaque bulletin (1000 bulletins × 2 choix × 2 composantes = 4000 tests au
+dépouillement, puis autant à l'audit).</p>
+
+<!--SUITE-->

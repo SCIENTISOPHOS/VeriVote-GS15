@@ -1,0 +1,115 @@
+<!-- =============================================================== -->
+<h1>6. Bloc 3 — HASH-GS-128 et HMAC-GS (<code>libgs15.py</code>)</h1>
+
+<h2>6.1 Construction Matyas–Meyer–Oseas itérée (Merkle–Damgård)</h2>
+<svg viewBox="0 0 700 120" width="100%" xmlns="http://www.w3.org/2000/svg">
+ <defs><marker id="f2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#333"/></marker></defs>
+ <g font-size="11">
+ <text x="10" y="70">IV</text>
+ <line x1="30" y1="66" x2="88" y2="66" stroke="#333" marker-end="url(#f2)"/>
+ <text x="40" y="58" font-size="9">clé</text>
+ <rect x="90" y="50" width="60" height="32" fill="#e4e9f3" stroke="#12306b"/><text x="120" y="70" text-anchor="middle">E</text>
+ <text x="112" y="15">M₁</text><line x1="120" y1="20" x2="120" y2="48" stroke="#333" marker-end="url(#f2)"/>
+ <line x1="120" y1="30" x2="185" y2="30" stroke="#333"/><line x1="185" y1="30" x2="185" y2="56" stroke="#333" marker-end="url(#f2)"/>
+ <line x1="150" y1="66" x2="176" y2="66" stroke="#333" marker-end="url(#f2)"/>
+ <circle cx="185" cy="66" r="9" fill="white" stroke="#333"/><text x="185" y="70" text-anchor="middle">⊕</text>
+ <line x1="194" y1="66" x2="268" y2="66" stroke="#333" marker-end="url(#f2)"/><text x="215" y="58">H₁ (clé)</text>
+ <rect x="270" y="50" width="60" height="32" fill="#e4e9f3" stroke="#12306b"/><text x="300" y="70" text-anchor="middle">E</text>
+ <text x="292" y="15">M₂</text><line x1="300" y1="20" x2="300" y2="48" stroke="#333" marker-end="url(#f2)"/>
+ <line x1="300" y1="30" x2="365" y2="30" stroke="#333"/><line x1="365" y1="30" x2="365" y2="56" stroke="#333" marker-end="url(#f2)"/>
+ <line x1="330" y1="66" x2="356" y2="66" stroke="#333" marker-end="url(#f2)"/>
+ <circle cx="365" cy="66" r="9" fill="white" stroke="#333"/><text x="365" y="70" text-anchor="middle">⊕</text>
+ <line x1="374" y1="66" x2="440" y2="66" stroke="#333" marker-end="url(#f2)"/><text x="392" y="58">H₂</text>
+ <text x="447" y="70">· · ·</text>
+ <line x1="480" y1="66" x2="548" y2="66" stroke="#333" marker-end="url(#f2)"/>
+ <rect x="550" y="50" width="60" height="32" fill="#e4e9f3" stroke="#12306b"/><text x="580" y="70" text-anchor="middle">E</text>
+ <text x="560" y="15">M_n (bourrage)</text><line x1="580" y1="20" x2="580" y2="48" stroke="#333" marker-end="url(#f2)"/>
+ <line x1="580" y1="30" x2="640" y2="30" stroke="#333"/><line x1="640" y1="30" x2="640" y2="56" stroke="#333" marker-end="url(#f2)"/>
+ <line x1="610" y1="66" x2="631" y2="66" stroke="#333" marker-end="url(#f2)"/>
+ <circle cx="640" cy="66" r="9" fill="white" stroke="#333"/><text x="640" y="70" text-anchor="middle">⊕</text>
+ <line x1="649" y1="66" x2="690" y2="66" stroke="#333" marker-end="url(#f2)"/><text x="655" y="95">empreinte</text>
+ <text x="10" y="112" font-size="10">H_i = E_{H_{i−1}}(M_i) ⊕ M_i : l'état chaîné sert de CLÉ, le bloc de message de TEXTE CLAIR, puis feed-forward (XOR) avec M_i.</text>
+ </g>
+</svg>
+<!--CONST libgs15.py IV_HASH,TAILLE_HASH-->
+<!--CODE libgs15.py bourrage_md-->
+<p><b>Bourrage « MD strengthening ».</b> On ajoute 0x80 (un bit 1 suivi de zéros), puis des zéros, puis la longueur du message
+<b>en bits</b> sur 8 octets, pour que le total soit multiple de 16. Il faut au minimum 1 + 8 = 9 octets : le nombre de zéros est
+(−(ℓ + 9)) mod 16. Si le message est aligné (ℓ ≡ 0 mod 16), cela donne 7 zéros, soit un bloc entier de bourrage, comme l'exige le
+sujet ; si ℓ ≡ 8 mod 16, 9 octets ne tiennent pas dans les 8 restants et on ajoute 15 zéros (24 octets de bourrage).</p>
+<p><b>Pourquoi la longueur ?</b> C'est ce qui rend Merkle–Damgård sûr : sans elle, les messages <i>M</i> et <i>M</i> ‖ 0x00 pourraient avoir le
+même bourrage final. Le théorème de Merkle–Damgård dit alors qu'une collision sur le hachage donne une collision sur la fonction de
+compression. Le 0x80 garantit que le bourrage est injectif (on sait toujours où finit le message).</p>
+<!--CODE libgs15.py hash_gs-->
+<p><b>Lecture.</b> On ajoute le bourrage, on part de l'IV fixe <code>b"GS15-Hash-128-v1"</code> (16 octets), et pour chaque bloc
+de 16 octets <i>M<sub>i</sub></i> : on chiffre <i>M<sub>i</sub></i> avec AES-GS <b>sous la clé</b> <i>H</i><sub><i>i</i>−1</sub>, puis on XOR le
+résultat avec <i>M<sub>i</sub></i>. Le XOR final (feed-forward) est essentiel : sans lui, la fonction <i>M</i> ↦ <i>E<sub>H</sub></i>(<i>M</i>)
+serait inversible par qui connaît <i>H</i> (il suffirait de déchiffrer), donc on fabriquerait des antécédents. Avec le XOR, inverser
+revient à résoudre <i>E<sub>H</sub></i>(<i>M</i>) ⊕ <i>M</i> = <i>cible</i>, sans structure exploitable.</p>
+<p><b>Coût</b> : un cadencement de clé + un chiffrement par bloc de 16 octets (la clé change à chaque bloc), soit environ 0,1 ms
+par bloc en Python pur. Tests exigés : déterminisme et <b>avalanche</b> (inverser 1 bit du message change en moyenne ~64 bits sur
+128 : mesuré entre 60 et 68 sur 300 essais dans <code>test_avalanche</code>).</p>
+<!--CONST libgs15.py H-->
+<!--CODE libgs15.py hash_gs_hex-->
+<p><code>H</code> est un alias (notation du sujet) ; <code>hash_gs_hex</code> renvoie l'empreinte en hexadécimal (format utilisé dans les JSON).</p>
+
+<h2>6.2 HMAC-GS (bonus) et comparaison en temps constant</h2>
+<!--CODE libgs15.py hmac_gs-->
+<p>HMAC(<i>K</i>, <i>m</i>) = H((<i>K'</i> ⊕ opad) ‖ H((<i>K'</i> ⊕ ipad) ‖ <i>m</i>)), avec <i>K'</i> la clé complétée par des zéros à la taille
+de bloc (16 octets ; une clé plus longue est d'abord hachée), ipad = 0x36…, opad = 0x5C…. Pourquoi pas simplement H(<i>K</i> ‖ <i>m</i>) ?
+Parce qu'avec Merkle–Damgård on peut <b>étendre</b> : connaissant H(<i>K</i> ‖ <i>m</i>), on calcule H(<i>K</i> ‖ <i>m</i> ‖ bourrage ‖ <i>m'</i>)
+en reprenant l'état chaîné, sans connaître <i>K</i> (attaque par extension de longueur). Le double hachage imbriqué de HMAC l'empêche.
+Utilisation : intégrité de l'archive (Encrypt-then-MAC, cf. phase 5).</p>
+<!--CODE libgs15.py egalite_temps_constant-->
+<p>Pour comparer un MAC reçu au MAC attendu, on n'utilise pas <code>==</code> qui s'arrête au premier octet différent : le temps de réponse
+révélerait combien d'octets sont justes, permettant de deviner le MAC octet par octet. On accumule les différences avec OR et on décide à la fin.</p>
+
+<!-- =============================================================== -->
+<h1>7. Bloc 4 — KDF-GS et DRBG-GS (<code>libgs15.py</code>)</h1>
+
+<h2>7.1 KDF-GS (type MGF1)</h2>
+<!--CODE libgs15.py kdf_gs-->
+<p>Produit <i>L</i> octets : H(graine ‖ 0<sub>32</sub>) ‖ H(graine ‖ 1<sub>32</sub>) ‖ … tronqué à <i>L</i>. Le compteur sur 4 octets
+big-endian rend chaque bloc différent. Usages dans le projet : (1) nonce déterministe de DSA-GS (<code>dsa_nonce</code>) ;
+(2) dérivation de la clé HMAC de l'archive à partir de la clé de session (<code>cle_mac_archive</code>). Propriété utile : la sortie pour
+<i>L</i> est un préfixe de la sortie pour <i>L'</i> &gt; <i>L</i> (testé).</p>
+
+<h2>7.2 DRBG-GS : Blum–Blum–Shub modifié</h2>
+<!--CODE libgs15.py generer_module_blum-->
+<p>Entier de Blum <i>n</i> = <i>pq</i> avec <i>p</i> ≡ <i>q</i> ≡ 3 (mod 4) (bits faibles forcés à 11). Dans ce cas, l'élévation au
+carré est une <b>permutation</b> des résidus quadratiques modulo <i>n</i>, et prédire BBS est aussi dur que factoriser <i>n</i>.
+<i>n</i> est public ; <i>p</i> et <i>q</i> ne servent plus (on peut les oublier).</p>
+<!--CONST libgs15.py PERIODE_RESEED-->
+<!--CODE libgs15.py DRBGGS.__init__-->
+<p>Le constructeur accepte un module existant (on peut partager un <i>n</i> public entre appareils, ce que fait la simulation) ou en
+génère un ; un <code>nonce</code> explicite (utile pour les tests et l'attaque 3) ou un nonce de 32 octets tiré de la
+<code>source_entropie</code> (par défaut <code>os.urandom</code>). Il initialise les <b>compteurs tracés</b> exigés par le sujet.</p>
+<!--CODE libgs15.py DRBGGS._semer-->
+<p><b>Semence</b> : <i>s</i><sub>0</sub> = H(nonce) mod <i>n</i>, comme dans le sujet. On écarte les cas dégénérés (<i>s</i> = 0 ou 1, qui
+resteraient fixes au carré, ou pgcd(<i>s</i>, <i>n</i>) ≠ 1, qui révélerait un facteur de <i>n</i>) en modifiant le nonce — probabilité
+négligeable. Remarque : H fait 128 bits, donc <i>s</i><sub>0</sub> &lt; 2<sup>128</sup> ≪ <i>n</i> ; les premiers carrés
+(<i>s</i><sub>0</sub><sup>2</sup>, 256 bits) ne sont pas encore réduits modulo <i>n</i> de 1024 bits. C'est une faiblesse mineure de la
+spécification, discutée en section 19.</p>
+<!--CODE libgs15.py DRBGGS.reseed-->
+<!--CODE libgs15.py DRBGGS.octet-->
+<p><b>Cœur du générateur</b> : <i>s</i> ← <i>s</i>² mod <i>n</i>, sortie = <i>s</i> &amp; 0xFF (8 bits de poids faible). Avant chaque sortie,
+si 2<sup>16</sup> sorties ont été produites depuis la dernière semence, on <b>re-sème</b> automatiquement avec un nonce frais : cela
+limite ce qu'un attaquant ayant compromis l'état peut prédire (sécurité « en arrière » et « en avant » partielle) et borne la
+longueur du flux exploitable. Les compteurs <code>nb_sorties</code>, <code>nb_reseed</code> et le <code>journal</code> tracent l'utilisation.</p>
+<div class="boite attention"><b class="t">Pourquoi 8 bits est plus faible qu'1 bit (Test 8 b)</b>
+La preuve de sécurité de BBS (Vazirani–Vazirani, Alexi–Chor–Goldreich–Schnorr) montre qu'on peut extraire
+O(log log <i>n</i>) bits par itération en restant aussi dur que la factorisation : pour <i>n</i> de 1024 bits, log<sub>2</sub>(log<sub>2</sub> 1024) = log<sub>2</sub>(10) ≈ 3 bits.
+Sortir 8 bits <b>dépasse</b> cette borne : on n'a plus de garantie prouvée. Concrètement, chaque sortie donne 8 équations sur l'état ;
+un attaquant qui accumule les octets dispose de bien plus d'information par carré, et les attaques par réseaux (Coppersmith) sur les
+bits de poids faible deviennent envisageables quand on en révèle une fraction importante. On gagne ×8 en vitesse au prix d'une
+sécurité seulement heuristique. Bien plus grave en pratique : la taille de l'espace des semences (attaque 3).</div>
+<!--CODE libgs15.py DRBGGS.octets-->
+<!--CODE libgs15.py DRBGGS.entier_aleatoire-->
+<p><b>Tirage uniforme sans biais</b> dans [<i>a</i>, <i>b</i>] : on tire juste assez d'octets, on ne garde que <code>nb_bits</code> bits
+(décalage à droite), et on <b>rejette</b> si la valeur dépasse l'étendue. Chaque tirage réussit avec probabilité ≥ 1/2, donc moins de
+2 essais en moyenne. Pourquoi ne pas faire « grand nombre mod étendue » ? Parce que cela favorise les petites valeurs (biais modulo) ;
+pour des nonces de signature, un biais même faible permet des attaques par réseaux qui retrouvent la clé.</p>
+<!--CODE libgs15.py DRBGGS.etat_compteurs-->
+<p>Exporte les compteurs (utilisés par les tests de re-seed).</p>
+
+<!--SUITE-->
