@@ -1,182 +1,165 @@
 """
-Interface en ligne de commande de VeriVote-GS.
+L'interface en ligne de commande :  python -m verivote <commande> [options]
 
-    python -m verivote setup    --question "..." --electeurs electeurs.json [--demo | --production]
-    python -m verivote keygen   --id E21
-    python -m verivote vote     --cles data/cles/E1.json --choix OUI
-    python -m verivote tally
-    python -m verivote archive
-    python -m verivote audit    [--cle-archive data/secrets/archive_rabin.json]
-    python -m verivote simulate --electeurs 25 --erreur 0.1 [--demo | --production]
-
-Toutes les commandes travaillent dans --dossier (defaut : data). Code de retour :
-0 = succes, 1 = audit/simulation en echec, 2 = erreur (diagnostic affiche, jamais de trace brute).
+Code de retour : 0 = succès ; 1 = audit ou simulation en échec ; 2 = erreur.
 """
 
 import argparse
-import json
 import sys
 
-import verivote  # noqa: F401  (ajuste sys.path pour trouver libgs15)
 from libgs15 import ErreurGS
-from verivote.formats import ErreurVeriVote, lire_json
-from verivote import protocole
+from verivote.formats import Chemins, ErreurVeriVote, exiger, lire_json
+from verivote.phase1_creation import creer_election, inscrire_electeur
+from verivote.phase2_vote import voter
+from verivote.phase4_depouillement import depouiller
+from verivote.phase5_archivage import archiver, extraire_archive
+from verivote.phase6_audit import auditer
+from verivote.simulation import simuler
+
+FICHIERS_PUBLICS = ["election", "registre", "board", "resultat", "archive", "archivage"]
 
 
-def lire_liste_electeurs(chemin_fichier):
-    """electeurs.json : soit ["E1", "E2", ...], soit {"electeurs": [...]}."""
-    donnees = lire_json(chemin_fichier, "liste des electeurs")
-    if isinstance(donnees, dict):
-        donnees = donnees.get("electeurs")
-    if not isinstance(donnees, list) or not all(isinstance(e, str) and e for e in donnees):
-        raise ErreurVeriVote("electeurs.json : liste d'identifiants (chaines) attendue")
-    return donnees
+def lire_chemins(options):
+    """Construit l'objet Chemins à partir des options --dossier, --election, --board..."""
+    return Chemins(options.dossier, **{nom: getattr(options, nom, None) for nom in FICHIERS_PUBLICS})
 
 
-def cmd_setup(args):
-    if args.electeurs:
-        electeurs = lire_liste_electeurs(args.electeurs)
-    else:
-        electeurs = ["E%d" % i for i in range(1, args.nb_electeurs + 1)]
-    _, _, mesures = protocole.setup(args.question, args.choix, electeurs, args.dossier,
-                                    mode=args.mode, nb_scrutateurs=args.scrutateurs)
-    print("Temps de calcul :")
-    for nom, t in mesures.items():
-        print("  %-34s %8.3f s" % (nom, t))
+def afficher_durees(chrono):
+    print("Durées :")
+    for ligne in chrono.lignes():
+        print(ligne)
+
+
+# ---------------------------------------------------------------------------
+# Une fonction par commande
+# ---------------------------------------------------------------------------
+
+def commande_setup(options):
+    noms = ["E%d" % i for i in range(1, options.nb_electeurs + 1)]
+    if options.electeurs:
+        noms = lire_json(options.electeurs)
+        exiger(isinstance(noms, list), "%s : une liste de noms est attendue" % options.electeurs)
+    _, _, chrono = creer_election(lire_chemins(options), options.question, options.choix, noms,
+                                  options.mode, options.scrutateurs, options.ecraser)
+    afficher_durees(chrono)
     return 0
 
 
-def cmd_keygen(args):
-    protocole.keygen(args.dossier, args.id)
+def commande_keygen(options):
+    afficher_durees(inscrire_electeur(lire_chemins(options), options.nom))
     return 0
 
 
-def cmd_vote(args):
-    protocole.vote(args.dossier, args.cles, args.choix)
+def commande_vote(options):
+    _, _, chrono = voter(lire_chemins(options), options.cles, options.choix)
+    afficher_durees(chrono)
     return 0
 
 
-def cmd_tally(args):
-    _, mesures = protocole.tally(args.dossier)
-    for nom, t in mesures.items():
-        print("  %-34s %8.3f s" % (nom, t))
+def commande_tally(options):
+    _, chrono = depouiller(lire_chemins(options))
+    afficher_durees(chrono)
     return 0
 
 
-def cmd_archive(args):
-    protocole.archive(args.dossier)
+def commande_archive(options):
+    _, chrono = archiver(lire_chemins(options))
+    afficher_durees(chrono)
     return 0
 
 
-def cmd_audit(args):
-    from verivote.audit import auditer
-    fichiers = {"election": args.election, "registre": args.registre, "board": args.board,
-                "resultat": args.resultat, "archive": args.archive, "archivage": args.archivage}
-    rapport = auditer(args.dossier, chemin_cle_archive=args.cle_archive, fichiers=fichiers)
+def commande_audit(options):
+    rapport = auditer(lire_chemins(options), options.cle_archive)
     print(rapport.texte())
     return 0 if rapport.succes else 1
 
 
-def cmd_ouvrir_archive(args):
-    from verivote.formats import lire_octets
-    archivage = lire_json(protocole.chemin(args.dossier, "archivage"), "archivage.json")
-    cle = lire_json(args.cle_archive, "cle d'archive")
-    contenu = protocole.ouvrir_archive(lire_octets(protocole.chemin(args.dossier, "archive"), "archive.bin"),
-                                       archivage, cle)
-    resultat = json.loads(contenu["resultat.json"])
-    print("Archive ouverte : %d lignes de bordereau ; resultat T = %s"
-          % (contenu["board.jsonl"].count("\n"), resultat.get("T")))
+def commande_ouvrir_archive(options):
+    extraire_archive(lire_chemins(options), options.cle_archive, options.sortie)
     return 0
 
 
-def cmd_simulate(args):
-    from verivote.simulation import simuler
-    if args.electeurs < 1 or not 0 <= args.erreur <= 1:
-        raise ErreurVeriVote("--electeurs >= 1 et 0 <= --erreur <= 1 attendus")
-    succes, _, _ = simuler(args.electeurs, args.erreur, args.mode, args.scrutateurs,
-                           args.dossier, args.graine)
+def commande_simulate(options):
+    succes, _, _ = simuler(lire_chemins(options), options.electeurs, options.erreur, options.mode,
+                           options.scrutateurs, options.graine)
     return 0 if succes else 1
 
 
+# ---------------------------------------------------------------------------
+# Description des options
+# ---------------------------------------------------------------------------
+
 def construire_parseur():
     parseur = argparse.ArgumentParser(prog="python -m verivote",
-                                      description="VeriVote-GS : vote electronique verifiable (GS15)")
-    sous = parseur.add_subparsers(dest="commande", required=True)
+                                      description="VeriVote-GS : vote électronique vérifiable")
+    commandes = parseur.add_subparsers(dest="commande", required=True, metavar="commande")
 
-    def ajouter_mode(p):
-        groupe = p.add_mutually_exclusive_group()
-        groupe.add_argument("--demo", dest="mode", action="store_const", const="demo",
-                            help="parametres courts (p de 128 bits), rapide (defaut)")
-        groupe.add_argument("--production", dest="mode", action="store_const", const="production",
-                            help="parametres de production (p de 1024 bits)")
-        p.set_defaults(mode="demo")
+    def ajouter(nom, fonction, aide, fichiers=(), mode=False, dossier=None):
+        """Déclare une commande avec les options qu'elle partage avec d'autres."""
+        commande = commandes.add_parser(nom, help=aide, description=aide)
+        commande.set_defaults(fonction=fonction)
+        commande.add_argument("--dossier", default=dossier, help="dossier de l'élection (défaut : %s)"
+                              % (dossier or "celui de --election, sinon data"))
+        for fichier in fichiers:
+            commande.add_argument("--" + fichier, help="chemin du fichier %s" % fichier)
+        if mode:
+            choix_mode = commande.add_mutually_exclusive_group()
+            choix_mode.add_argument("--demo", dest="mode", action="store_const", const="demo",
+                                    help="petits nombres (128 bits), rapide : c'est le défaut")
+            choix_mode.add_argument("--production", dest="mode", action="store_const",
+                                    const="production", help="nombres de 1024 bits")
+            commande.set_defaults(mode="demo")
+            commande.add_argument("--scrutateurs", type=int, default=3, help="nombre de scrutateurs")
+        return commande
 
-    p = sous.add_parser("setup", help="phase 1 : cree l'election, les cles et le registre certifie")
-    p.add_argument("--question", required=True)
-    p.add_argument("--choix", nargs="+", default=["NON", "OUI"])
-    p.add_argument("--electeurs", help="fichier JSON : liste des identifiants d'electeurs")
-    p.add_argument("--nb-electeurs", type=int, default=20, help="si --electeurs absent : E1..En")
-    p.add_argument("--scrutateurs", type=int, default=3, help="nombre de scrutateurs (cle repartie)")
-    p.add_argument("--dossier", default="data")
-    ajouter_mode(p)
-    p.set_defaults(fonction=cmd_setup)
+    c = ajouter("setup", commande_setup, "Phase 1 : crée une élection", mode=True)
+    c.add_argument("--question", required=True)
+    c.add_argument("--choix", nargs="+", default=["NON", "OUI"])
+    c.add_argument("--electeurs", help='fichier JSON contenant la liste des noms : ["E1", "E2"]')
+    c.add_argument("--nb-electeurs", type=int, default=20, help="sans --electeurs : crée E1, E2, ...")
+    c.add_argument("--ecraser", action="store_true", help="remplace une élection existante")
 
-    p = sous.add_parser("keygen", help="genere et certifie la cle DSA-GS d'un nouvel electeur")
-    p.add_argument("--id", required=True)
-    p.add_argument("--dossier", default="data")
-    p.set_defaults(fonction=cmd_keygen)
+    c = ajouter("keygen", commande_keygen, "Phase 1 : inscrit un électeur de plus", ["election", "registre"])
+    c.add_argument("--nom", "--id", required=True)
 
-    p = sous.add_parser("vote", help="phase 2 : chiffre, signe et depose un bulletin")
-    p.add_argument("--cles", required=True, help="fichier de cles de l'electeur (data/cles/E1.json)")
-    p.add_argument("--choix", required=True)
-    p.add_argument("--dossier", default="data")
-    p.set_defaults(fonction=cmd_vote)
+    c = ajouter("vote", commande_vote, "Phases 2 et 3 : vote", ["election", "board"])
+    c.add_argument("--cles", required=True, help="fichier de clés de l'électeur (data/cles/E1.json)")
+    c.add_argument("--choix", required=True)
 
-    p = sous.add_parser("tally", help="phase 4 : depouillement homomorphe et PV signe")
-    p.add_argument("--dossier", default="data")
-    p.set_defaults(fonction=cmd_tally)
+    ajouter("tally", commande_tally, "Phase 4 : dépouille", ["election", "registre", "board", "resultat"])
+    ajouter("archive", commande_archive, "Phase 5 : archive", FICHIERS_PUBLICS)
 
-    p = sous.add_parser("archive", help="phase 5 : archive chiffree (AES-GS-CTR + Rabin-GS)")
-    p.add_argument("--dossier", default="data")
-    p.set_defaults(fonction=cmd_archive)
+    c = ajouter("audit", commande_audit, "Phase 6 : vérifie tout", FICHIERS_PUBLICS)
+    c.add_argument("--cle-archive", help="clé secrète d'archive, pour vérifier aussi le déchiffrement")
 
-    p = sous.add_parser("audit", help="phase 6 : rejoue et verifie tout (verdict detaille)")
-    p.add_argument("--dossier", default="data")
-    for nom in ("election", "registre", "board", "resultat", "archive", "archivage"):
-        p.add_argument("--" + nom, help="chemin de %s (defaut : dans --dossier)" % nom)
-    p.add_argument("--cle-archive", help="cle privee Rabin pour verifier le dechiffrement de l'archive")
-    p.set_defaults(fonction=cmd_audit)
+    c = ajouter("ouvrir-archive", commande_ouvrir_archive, "Déchiffre l'archive",
+                ["election", "archive", "archivage"])
+    c.add_argument("--cle-archive", required=True)
+    c.add_argument("--sortie", required=True, help="dossier où écrire les fichiers restitués")
 
-    p = sous.add_parser("ouvrir-archive", help="dechiffre l'archive avec la cle d'archive")
-    p.add_argument("--dossier", default="data")
-    p.add_argument("--cle-archive", required=True)
-    p.set_defaults(fonction=cmd_ouvrir_archive)
-
-    p = sous.add_parser("simulate", help="simulation complete avec evenements adverses")
-    p.add_argument("--electeurs", type=int, default=25)
-    p.add_argument("--erreur", type=float, default=0.1, help="proportion d'evenements adverses")
-    p.add_argument("--scrutateurs", type=int, default=3)
-    p.add_argument("--graine", help="graine du scenario (reproductible)")
-    p.add_argument("--dossier", default="data/simulation")
-    ajouter_mode(p)
-    p.set_defaults(fonction=cmd_simulate)
+    c = ajouter("simulate", commande_simulate, "Joue une élection complète avec des incidents",
+                mode=True, dossier="data/simulation")
+    c.add_argument("--electeurs", type=int, default=25)
+    c.add_argument("--erreur", type=float, default=0.1, help="proportion d'incidents (0 à 1)")
+    c.add_argument("--graine", help="rend le scénario rejouable à l'identique")
     return parseur
 
 
-def main(argv=None):
-    args = construire_parseur().parse_args(argv)
+def main(arguments=None):
+    if hasattr(sys.stdout, "reconfigure"):        # ne jamais planter sur un accent à l'affichage
+        sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
+    options = construire_parseur().parse_args(arguments)
     try:
-        return args.fonction(args)
-    except (ErreurVeriVote, ErreurGS) as e:
-        print("ERREUR : %s" % e, file=sys.stderr)
-        return 2
+        return options.fonction(options)
+    except (ErreurVeriVote, ErreurGS) as erreur:
+        print("ERREUR : %s" % erreur, file=sys.stderr)
     except KeyboardInterrupt:
-        print("interrompu", file=sys.stderr)
-        return 130
-    except (KeyError, TypeError, ValueError, IndexError, OSError) as e:
-        # Filet de securite : une donnee malformee non anticipee ne doit pas produire de trace brute
-        print("ERREUR : donnee invalide ou inattendue (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
-        return 2
+        print("Interrompu.", file=sys.stderr)
+    except (OSError, ArithmeticError, LookupError, TypeError, ValueError) as erreur:
+        # dernier filet : une donnée malveillante que nous n'aurions pas prévue
+        print("ERREUR : donnée inattendue (%s : %s)" % (type(erreur).__name__, erreur), file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

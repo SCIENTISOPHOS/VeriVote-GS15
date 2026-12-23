@@ -1,159 +1,148 @@
 """
-Simulation complete d'une election (commande `simulate`) : >= 20 electeurs, avec une proportion
-d'evenements errones ou adverses, puis depouillement, archivage, audit et statistiques de temps.
+Simulation d'une élection complète (commande simulate) avec des incidents volontaires.
 
-Les choix du scenario (qui vote quoi, quels incidents) sont tires avec un DRBG-GS (et non avec
-`random`, reserve par le sujet a la recherche de nombres premiers) ; l'option --graine rend le
-scenario reproductible.
+Le simulateur connaît le vrai vote de chacun : il sait donc quel résultat le
+dépouillement DOIT trouver, malgré les bulletins faux, recopiés ou illisibles.
 """
 
 import os
 import shutil
-import time
 
-from libgs15 import DRBGGS, inverse_mod, generer_module_blum
-from verivote.audit import auditer
-from verivote.formats import lire_json, signer_objet
-from verivote.protocole import (
-    MODES, Bordereau, archive, chemin, chemin_cle_electeur, creer_bulletin, generer_cle_electeur,
-    setup, tally,
-)
+from libgs15 import DRBG, generer_blum, inverse_mod
+from verivote.formats import Chrono, ecrire_octets, exiger, lire_json, signer_json
+from verivote.phase1_creation import ECHAUFFEMENT, MODES, creer_cles_electeur, creer_election
+from verivote.phase2_vote import creer_bulletin
+from verivote.phase3_bordereau import Bordereau
+from verivote.phase4_depouillement import depouiller
+from verivote.phase5_archivage import archiver
+from verivote.phase6_audit import auditer
 
-EVENEMENTS = [
-    # evenements portes par l'electeur lui-meme (son bulletin est defectueux)
-    "doublon",             # il vote deux fois : seul le dernier bulletin compte
-    "signature_invalide",  # signature corrompue
-    "contenu_altere",      # bulletin modifie apres signature (tentative de changer le vote)
-    "hors_groupe",         # electeur malveillant : composante a = p - 1 (pas un carre)
-    # evenements d'un attaquant exterieur (l'electeur vote normalement en plus)
-    "inconnu",             # bulletin d'une personne non inscrite
-    "rejeu",               # recopie d'un bulletin valide deja publie
-    "malforme",            # ligne JSON aux champs invalides (types, bornes)
-    "autre_election",      # bulletin signe mais destine a une autre election
-]
+# Incidents où le bulletin de l'électeur est lui-même incorrect : sa voix est perdue
+BULLETIN_ABIME = ["signature_invalide", "contenu_altere", "hors_groupe"]
+# Incidents où une ligne parasite s'ajoute : la voix de l'électeur compte quand même
+LIGNE_PARASITE = ["inconnu", "rejeu", "malforme", "autre_election"]
+# "doublon" : l'électeur vote une deuxième fois, seul son dernier vote compte
+INCIDENTS = BULLETIN_ABIME + LIGNE_PARASITE + ["doublon"]
+# Module de Blum FIXE, réservé au hasard du scénario : la suite du DRBG dépend de la graine ET du
+# module, il faut donc garder le même pour rejouer un scénario. Il ne protège aucun secret.
+MODULE_SCENARIO = 0xacfcdf516878692d6480a074dcca1e6993b55fa02638e84f551e3a19e626af19
 
 
-def simuler(nb_electeurs=25, taux_erreur=0.1, mode="demo", nb_scrutateurs=3,
-            dossier=os.path.join("data", "simulation"), graine=None, journal=print):
-    if nb_electeurs < 1:
-        raise ValueError("au moins un electeur")
-    if os.path.isdir(dossier):
+def abimer(incident, bulletin, dom, cles):
+    """Rend incorrect un bulletin qui était valable."""
+    if incident == "signature_invalide":
+        r, s = bulletin["sig"]
+        bulletin["sig"] = [r, s % (dom.q - 1) + 1]                 # un autre s, dans les bornes
+    elif incident == "contenu_altere":                             # +1 voix au choix 0, -1 au choix 1
+        bulletin["b"][0] = bulletin["b"][0] * dom.g % dom.p
+        bulletin["b"][1] = bulletin["b"][1] * inverse_mod(dom.g, dom.p) % dom.p
+    elif incident == "hors_groupe":                                # p-1 n'est pas d'ordre q
+        bulletin["a"][0] = dom.p - 1
+        signer_json(dom, cles["x"], bulletin)                      # et il re-signe : signature valable
+    return bulletin
+
+
+def fabriquer_parasite(incident, election, dom, cles, ancien, num, drbg):
+    """Fabrique une ligne qui n'aurait jamais dû être déposée."""
+    if incident == "inconnu":                                      # personne non inscrite
+        intrus = creer_cles_electeur(election, dom, "INTRUS", drbg)
+        return creer_bulletin(election, dom, intrus, 0, num, drbg)
+    if incident == "rejeu":                                        # copie d'un ancien bulletin
+        return ancien
+    if incident == "autre_election":
+        autre = dict(election, id="00" * 8)
+        return creer_bulletin(autre, dom, cles, 0, num, drbg)
+    return {"a": "0xZZ", "b": [-1, 2 ** 5000], "electeur": cles["electeur"],      # malforme
+            "election": election["id"], "num": "?", "sig": [0, 0]}
+
+
+def preparer_dossier(dossier):
+    """Vide le dossier, mais SEULEMENT s'il a été créé par une simulation précédente."""
+    temoin = os.path.join(dossier, "simulation.txt")
+    if os.path.exists(dossier) and os.listdir(dossier):
+        exiger(os.path.exists(temoin),
+               "%s contient déjà des fichiers qui ne viennent pas d'une simulation" % dossier)
         shutil.rmtree(dossier)
-    stats = {}
-    electeurs = ["E%d" % i for i in range(1, nb_electeurs + 1)]
+    ecrire_octets(temoin, "Dossier créé par la commande simulate.\n".encode("utf-8"))
 
-    # ---------------------------------------------------------------- phase 1
-    journal("=== Phase 1 : mise en place (%s) ===" % mode)
-    debut = time.perf_counter()
-    election, dom, mesures = setup("Approuvez-vous le projet VeriVote ?", ["NON", "OUI"], electeurs,
-                                   dossier, mode=mode, nb_scrutateurs=nb_scrutateurs, journal=journal)
-    stats["setup (total)"] = time.perf_counter() - debut
-    for nom, t in mesures.items():
-        stats["  setup / " + nom] = t
 
-    # Alea du scenario et des electeurs : un module de Blum public partage, une graine par appareil
-    n_blum, _, _ = generer_module_blum(MODES[mode]["bits_drbg"])
-    scenario = DRBGGS(n=n_blum, nonce=graine.encode() if graine else None)
-    k = len(election["choix"])
+def simuler(chemins, nb_electeurs=25, taux_incidents=0.1, mode="demo", nb_scrutateurs=3,
+            graine=None, afficher=print):
+    """Joue les 6 phases. Renvoie (succès, rapport d'audit, durées)."""
+    exiger(nb_electeurs >= 1, "il faut au moins un électeur")
+    exiger(0 <= taux_incidents <= 1, "le taux d'incidents doit être entre 0 et 1")
+    preparer_dossier(chemins.dossier)
+    chrono = Chrono()
 
-    def tirage(proba):
-        return scenario.entier_aleatoire(0, 9999) < int(proba * 10000)
+    afficher("=== Phase 1 : mise en place ===")
+    noms = ["E%d" % i for i in range(1, nb_electeurs + 1)]
+    with chrono.etape("1. mise en place"):
+        election, dom, details = creer_election(chemins, "Approuvez-vous le projet VeriVote ?",
+                                                ["NON", "OUI"], noms, mode, nb_scrutateurs,
+                                                afficher=afficher)
 
-    # ---------------------------------------------------------------- phases 2-3
-    journal("=== Phases 2-3 : vote et bordereau ===")
-    bordereau = Bordereau(chemin(dossier, "board"), election["id"])
-    attendu = {}                 # electeur -> indice du choix de son dernier bulletin valide
-    incidents = {e: 0 for e in EVENEMENTS}
-    deuxieme_tour = []           # (cle, choix) des electeurs qui revoteront
-    publies = []                 # bulletins valides deja publies (pour le rejeu)
-    nb_lignes_temps = 0
-    debut_vote = time.perf_counter()
+    # Le hasard du scénario (qui vote quoi, quels incidents). Avec --graine, il est rejouable.
+    hasard = DRBG(MODULE_SCENARIO, nonce=graine.encode("utf-8") if graine else None, echauffement=ECHAUFFEMENT)
+    # Chaque électeur a son propre générateur, avec sa propre graine
+    n_appareils, _, _ = generer_blum(MODES[mode]["drbg"])
 
-    for electeur in electeurs:
-        cle = lire_json(chemin_cle_electeur(dossier, electeur), "cle electeur")
-        appareil = DRBGGS(n=n_blum)                       # DRBG propre a l'appareil de l'electeur
-        choix = scenario.entier_aleatoire(0, k - 1)
-        evenement = EVENEMENTS[scenario.entier_aleatoire(0, len(EVENEMENTS) - 1)] if tirage(taux_erreur) else None
-        bulletin = creer_bulletin(election, dom, cle, choix, bordereau.nb_lignes, appareil)
-        nb_lignes_temps += 1
-        if evenement is None or evenement in ("inconnu", "rejeu", "malforme", "autre_election"):
+    afficher("=== Phases 2 et 3 : vote et bordereau ===")
+    vote_attendu = {}                             # électeur -> son dernier vote valable
+    compteur = {incident: 0 for incident in INCIDENTS}
+    deja_publies, a_revoter = [], []
+    bordereau = Bordereau(chemins.board, election["id"])
+
+    def deposer_vote(cles, incident=None):
+        drbg = DRBG(n_appareils, echauffement=ECHAUFFEMENT)
+        choix = hasard.entier(0, 1)
+        bulletin = creer_bulletin(election, dom, cles, choix, bordereau.nb_lignes, drbg)
+        if incident in BULLETIN_ABIME:
+            bordereau.ajouter(abimer(incident, bulletin, dom, cles))
+        else:
             bordereau.ajouter(bulletin)
-            attendu[electeur] = choix
-            publies.append(bulletin)
-        elif evenement == "doublon":
-            bordereau.ajouter(bulletin)
-            attendu[electeur] = choix
-            deuxieme_tour.append((cle, scenario.entier_aleatoire(0, k - 1)))
-        elif evenement == "signature_invalide":
-            r, s = bulletin["sig"]
-            bulletin["sig"] = [r, s + 1 if s + 1 < dom.q else 1]
-            bordereau.ajouter(bulletin)
-        elif evenement == "contenu_altere":
-            autre = (choix + 1) % k                       # on tente de deplacer la voix
-            bulletin["b"][choix] = (bulletin["b"][choix] * inverse_mod(dom.g, dom.p)) % dom.p
-            bulletin["b"][autre] = (bulletin["b"][autre] * dom.g) % dom.p
-            bordereau.ajouter(bulletin)
-        elif evenement == "hors_groupe":
-            bulletin["a"][0] = dom.p - 1                  # -1 n'est pas un carre modulo p
-            signer_objet(dom, cle["x"], bulletin, "sig", exclus=("h",))
-            bordereau.ajouter(bulletin)
+            deja_publies.append(bulletin)
+            vote_attendu[cles["electeur"]] = choix
+        if incident in LIGNE_PARASITE:
+            ancien = deja_publies[hasard.entier(0, len(deja_publies) - 1)]
+            bordereau.ajouter(fabriquer_parasite(incident, election, dom, cles, ancien,
+                                                 bordereau.nb_lignes, drbg))
 
-        if evenement == "inconnu":
-            intrus = generer_cle_electeur(election, dom, "INTRUS-" + electeur, appareil)
-            bordereau.ajouter(creer_bulletin(election, dom, intrus, 0, bordereau.nb_lignes, appareil))
-        elif evenement == "rejeu":
-            copie = dict(publies[scenario.entier_aleatoire(0, len(publies) - 1)])
-            copie.pop("h", None)
-            bordereau.ajouter(copie)
-        elif evenement == "malforme":
-            bordereau.ajouter({"a": "0xZZ", "b": [-1, 2 ** 5000], "electeur": electeur,
-                               "election": election["id"], "num": "?", "sig": [0, 0]})
-        elif evenement == "autre_election":
-            faux = dict(election, id="00" * 8)
-            bordereau.ajouter(creer_bulletin(faux, dom, dict(cle, election="00" * 8), choix,
-                                             bordereau.nb_lignes, appareil))
-        if evenement:
-            incidents[evenement] += 1
+    with chrono.etape("2-3. vote et bordereau"):
+        for nom in noms:
+            cles = lire_json(chemins.electeur(nom))
+            incident = None
+            if hasard.entier(1, 10000) <= taux_incidents * 10000:
+                incident = INCIDENTS[hasard.entier(0, len(INCIDENTS) - 1)]
+                compteur[incident] += 1
+            deposer_vote(cles, incident)
+            if incident == "doublon":
+                a_revoter.append(cles)
+        for cles in a_revoter:
+            deposer_vote(cles)
+    afficher("%d lignes ; incidents : %s" % (bordereau.nb_lignes, ", ".join(
+        "%s x%d" % couple for couple in compteur.items() if couple[1]) or "aucun"))
 
-    for cle, choix in deuxieme_tour:                       # les electeurs "doublon" revotent
-        appareil = DRBGGS(n=n_blum)
-        bordereau.ajouter(creer_bulletin(election, dom, cle, choix, bordereau.nb_lignes, appareil))
-        attendu[cle["electeur"]] = choix
-        nb_lignes_temps += 1
-    duree_vote = time.perf_counter() - debut_vote
-    stats["vote (chiffrement + signature + depot)"] = duree_vote
-    journal("%d lignes au bordereau ; incidents injectes : %s"
-            % (bordereau.nb_lignes, ", ".join("%s=%d" % (e, n) for e, n in incidents.items() if n) or "aucun"))
+    afficher("=== Phase 4 : dépouillement ===")
+    with chrono.etape("4. dépouillement"):
+        resultat, _ = depouiller(chemins, afficher=afficher)
+    votes = list(vote_attendu.values())
+    attendu = [votes.count(0), votes.count(1)]
+    conforme = resultat["T"] == attendu
+    afficher("Résultat attendu : NON = %d, OUI = %d -> %s"
+             % (attendu[0], attendu[1], "CONFORME" if conforme else "NON CONFORME"))
 
-    # ---------------------------------------------------------------- phase 4
-    journal("=== Phase 4 : depouillement ===")
-    debut = time.perf_counter()
-    resultat, mesures = tally(dossier, journal=journal)
-    stats["depouillement (total)"] = time.perf_counter() - debut
-    for nom, t in mesures.items():
-        stats["  tally / " + nom] = t
-    attendu_T = [sum(1 for c in attendu.values() if c == j) for j in range(k)]
-    conforme = attendu_T == resultat["T"]
-    journal("Resultat attendu par le simulateur : %s -> %s"
-            % (attendu_T, "CONFORME" if conforme else "NON CONFORME"))
+    afficher("=== Phase 5 : archivage ===")
+    with chrono.etape("5. archivage"):
+        archiver(chemins, afficher=afficher)
 
-    # ---------------------------------------------------------------- phase 5
-    journal("=== Phase 5 : archivage ===")
-    debut = time.perf_counter()
-    archive(dossier, journal=journal)
-    stats["archivage"] = time.perf_counter() - debut
+    afficher("=== Phase 6 : audit ===")
+    with chrono.etape("6. audit"):
+        rapport = auditer(chemins, chemins.cle_archive)
+    afficher(rapport.texte())
 
-    # ---------------------------------------------------------------- phase 6
-    journal("=== Phase 6 : audit ===")
-    debut = time.perf_counter()
-    rapport = auditer(dossier, chemin_cle_archive=chemin(dossier, "archive_rabin"))
-    stats["audit"] = time.perf_counter() - debut
-    journal(rapport.texte())
-
-    journal("=== Statistiques de temps ===")
-    for nom, t in stats.items():
-        journal("  %-48s %8.3f s" % (nom, t))
-    journal("  %-48s %8.1f" % ("debit de vote (bulletins/s)", nb_lignes_temps / duree_vote if duree_vote else 0))
-    journal("  %-48s %8.1f" % ("debit de depouillement (lignes/s)",
-                               bordereau.nb_lignes / stats["depouillement (total)"]))
-    return conforme and rapport.succes, rapport, stats
+    afficher("=== Durées ===")
+    for ligne in chrono.lignes() + ["  Détail de la mise en place :"] + details.lignes():
+        afficher(ligne)
+    for etape in ("2-3. vote et bordereau", "4. dépouillement", "6. audit"):
+        afficher("  %-42s %9.1f bulletins/s" % (etape, bordereau.nb_lignes / chrono.temps[etape]))
+    return conforme and rapport.succes, rapport, chrono

@@ -1,180 +1,225 @@
-"""Protocole VeriVote-GS de bout en bout + robustesse face aux entrees malveillantes."""
+"""Phases 1 à 5 : création, vote, bordereau, dépouillement, archivage."""
 
-import json
 import os
-import shutil
 import tempfile
 import unittest
 
-import _chemin  # noqa: F401
-from verivote import protocole as P
-from verivote.__main__ import main as cli
-from verivote.audit import auditer
-from verivote.formats import canon, contenu_sans
+from blocs import bloc1_arithmetique as bloc1
+from verivote.formats import Chemins, ErreurVeriVote, canon, ecrire_octets, lire_json, lire_octets
+from verivote.phase1_creation import charger_election, charger_registre, creer_election, inscrire_electeur, nouveau_drbg
+from verivote.phase2_vote import creer_bulletin, voter
+from verivote.phase3_bordereau import Bordereau, lire_lignes, verifier_chaine
+from verivote.phase4_depouillement import depouiller
+from verivote.phase5_archivage import archiver, dechiffrer_authentifie, chiffrer_authentifie, extraire_archive
+from verivote.phase6_audit import auditer
+from verivote.simulation import INCIDENTS, abimer, fabriquer_parasite, simuler
 
 
-def silence(*_args):
+def muet(*_):
     pass
 
 
-def charger(chemin):
-    with open(chemin, encoding="utf-8") as f:
-        return json.load(f)
+class AvecElection(unittest.TestCase):
+    """Crée une élection neuve pour chaque test."""
 
+    choix = ["NON", "OUI"]
+    electeurs = ["E1", "E2", "E3"]
 
-def sauver(chemin, obj):
-    with open(chemin, "w", encoding="utf-8") as f:
-        json.dump(obj, f)
-
-
-class TestProtocole(unittest.TestCase):
     def setUp(self):
-        self.dossier = tempfile.mkdtemp(prefix="verivote_")
-        self.election, self.dom, _ = P.setup("Question ?", ["A", "B", "C"], ["E1", "E2", "E3", "E4"],
-                                             self.dossier, nb_scrutateurs=2, journal=silence)
-        self.cle = lambda e: P.chemin_cle_electeur(self.dossier, e)
-        for electeur, choix in (("E1", "A"), ("E2", "B"), ("E3", "B"), ("E4", "C"), ("E1", "C")):
-            P.vote(self.dossier, self.cle(electeur), choix, journal=silence)
+        temporaire = tempfile.TemporaryDirectory()
+        self.addCleanup(temporaire.cleanup)
+        self.dossier = temporaire.name
+        self.chemins = Chemins(self.dossier)
+        self.election, self.dom, _ = creer_election(self.chemins, "Question ?", self.choix,
+                                                    self.electeurs, afficher=muet)
 
-    def tearDown(self):
-        shutil.rmtree(self.dossier, ignore_errors=True)
+    def voter(self, nom, choix):
+        return voter(self.chemins, self.chemins.electeur(nom), choix, muet)
 
-    def chemin(self, nom):
-        return P.chemin(self.dossier, nom)
+    def depouiller(self):
+        return depouiller(self.chemins, muet)[0]
 
-    def lignes(self):
-        with open(self.chemin("board"), encoding="utf-8") as f:
-            return f.read().splitlines()
 
-    def ecrire_lignes(self, lignes):
-        with open(self.chemin("board"), "w", encoding="utf-8") as f:
-            f.write("\n".join(lignes) + "\n")
+class TestCreation(AvecElection):
+    def test_fichiers(self):
+        election, _ = charger_election(self.chemins.election)
+        self.assertEqual(election["choix"], ["NON", "OUI"])
+        cles, defauts = charger_registre(self.chemins.registre, election, self.dom)
+        self.assertEqual((sorted(cles), defauts), (["E1", "E2", "E3"], []))
 
-    def recalculer_chaine(self, lignes):
-        """Ce que ferait un attaquant habile : recalculer toutes les empreintes apres modification."""
-        h = P.h0(self.election["id"])
-        sortie = []
-        for texte in lignes:
-            ligne = json.loads(texte)
-            ligne["h"] = h.hex()
-            h = P.empreinte_ligne(h, ligne)
-            sortie.append(canon(ligne).decode())
-        return sortie
+    def test_ne_pas_ecraser(self):
+        with self.assertRaisesRegex(ErreurVeriVote, "existe déjà"):
+            creer_election(self.chemins, "Q", ["A", "B"], ["E1"], afficher=muet)
 
-    def depouiller_et_archiver(self):
-        P.tally(self.dossier, journal=silence)
-        P.archive(self.dossier, journal=silence)
+    def test_parametres_refuses(self):
+        for choix, electeurs in ((["OUI"], ["E1"]), (["A", "A"], ["E1"]), (["A", "B"], ["E1", "e1"]),
+                                 (["A", "B"], ["../pirate"]), (["A", "B"], [""])):
+            with self.assertRaises(ErreurVeriVote):
+                creer_election(Chemins(self.dossier + "/x"), "Q", choix, electeurs, afficher=muet)
 
-    def controle(self, rapport, debut_intitule):
-        return [c for c in rapport.controles if c[1].startswith(debut_intitule)]
+    def test_election_modifiee_refusee(self):
+        texte = lire_octets(self.chemins.election).replace(b"Question ?", b"Question !")
+        ecrire_octets(self.chemins.election, texte)
+        with self.assertRaisesRegex(ErreurVeriVote, "signature"):
+            self.voter("E1", "OUI")
 
-    # ------------------------------------------------------------------ cas nominal
-    def test_cycle_complet(self):
-        resultat, _ = P.tally(self.dossier, journal=silence)
-        self.assertEqual(resultat["T"], [0, 2, 2])            # E1 a revote C : A=0, B=2, C=2
-        self.assertEqual(resultat["retenus"], [1, 2, 3, 4])
-        self.assertEqual(resultat["exclusions"][0]["num"], 0)
-        P.archive(self.dossier, journal=silence)
-        rapport = auditer(self.dossier, chemin_cle_archive=self.chemin("archive_rabin"))
-        self.assertTrue(rapport.succes, rapport.texte())
+    def test_inscription(self):
+        inscrire_electeur(self.chemins, "E4", muet)
+        self.voter("E4", "OUI")
+        self.assertEqual(self.depouiller()["T"], [0, 1])
+        with self.assertRaisesRegex(ErreurVeriVote, "déjà inscrit"):
+            inscrire_electeur(self.chemins, "E4", muet)
 
-    def test_keygen_nouvel_electeur(self):
-        P.keygen(self.dossier, "E5", journal=silence)
-        P.vote(self.dossier, self.cle("E5"), "A", journal=silence)
-        resultat, _ = P.tally(self.dossier, journal=silence)
-        self.assertEqual(resultat["T"], [1, 2, 2])
 
-    # ------------------------------------------------------------------ attaque 4 : alterations
-    def test_ligne_modifiee_chaine_rompue(self):
-        self.depouiller_et_archiver()
-        lignes = self.lignes()
-        lignes[2] = lignes[2].replace('"electeur":"E3"', '"electeur":"E2"')
-        self.ecrire_lignes(lignes)
-        rapport = auditer(self.dossier)
-        self.assertFalse(rapport.succes)
-        echec = self.controle(rapport, "chaine de hachage")[0]
-        self.assertEqual(echec[0], "ECHEC")
-        self.assertIn("ligne 3", echec[2])                     # la ligne SUIVANTE detecte la rupture
+class TestVoteEtDepouillement(AvecElection):
+    def test_scenario_simple(self):
+        self.voter("E1", "OUI")
+        self.voter("E2", "NON")
+        self.voter("E3", "OUI")
+        self.assertEqual(self.depouiller()["T"], [1, 2])
 
-    def test_ligne_supprimee_recalculee(self):
-        self.depouiller_et_archiver()
-        lignes = self.lignes()
-        del lignes[3]
-        self.ecrire_lignes(self.recalculer_chaine(lignes))
-        rapport = auditer(self.dossier)
-        self.assertFalse(rapport.succes)
-        self.assertEqual(self.controle(rapport, "chaine de hachage")[0][0], "OK")
-        self.assertEqual(self.controle(rapport, "empreinte du bordereau signee")[0][0], "ECHEC")
+    def test_seul_le_dernier_vote_compte(self):
+        self.voter("E1", "OUI")
+        self.voter("E1", "NON")
+        resultat = self.depouiller()
+        self.assertEqual((resultat["T"], resultat["retenus"]), ([1, 0], [1]))
+        self.assertEqual(resultat["exclusions"][0]["motif"], "remplacé par le bulletin 1")
 
-    def test_reordonnancement(self):
-        self.depouiller_et_archiver()
-        lignes = self.lignes()
-        lignes[1], lignes[2] = lignes[2], lignes[1]
-        self.ecrire_lignes(self.recalculer_chaine(lignes))
-        rapport = auditer(self.dossier)
-        self.assertFalse(rapport.succes)
-        self.assertEqual(self.controle(rapport, "liste des bulletins retenus")[0][0], "ECHEC")
-
-    def test_pv_modifie(self):
-        P.tally(self.dossier, journal=silence)
-        resultat = charger(self.chemin("resultat"))
-        resultat["T"] = [2, 1, 1]
-        sauver(self.chemin("resultat"), resultat)
-        rapport = auditer(self.dossier)
-        self.assertEqual(self.controle(rapport, "signature de l'autorite sur le PV")[0][0], "ECHEC")
-        self.assertEqual(self.controle(rapport, "resultat du choix")[0][0], "ECHEC")
-
-    def test_archive_alteree(self):
-        self.depouiller_et_archiver()
-        with open(self.chemin("archive"), "r+b") as f:
-            f.seek(20)
-            octet = f.read(1)
-            f.seek(20)
-            f.write(bytes([octet[0] ^ 1]))
-        rapport = auditer(self.dossier, chemin_cle_archive=self.chemin("archive_rabin"))
-        self.assertEqual(self.controle(rapport, "empreinte et taille de archive.bin")[0][0], "ECHEC")
-        self.assertEqual(self.controle(rapport, "dechiffrement de l'archive")[0][0], "ECHEC")
-
-    # ------------------------------------------------------------------ entrees malveillantes
-    def test_json_invalide_sans_plantage(self):
-        with open(self.chemin("election"), "w", encoding="utf-8") as f:
-            f.write('{"id": "tronque", "p": 12')
-        self.assertEqual(cli(["tally", "--dossier", self.dossier]), 2)
-        rapport = auditer(self.dossier)
-        self.assertFalse(rapport.succes)
-
-    def test_entiers_hors_bornes(self):
-        election = charger(self.chemin("election"))
-        election["g"] = -5
-        sauver(self.chemin("election"), election)
-        self.assertEqual(cli(["vote", "--dossier", self.dossier, "--cles", self.cle("E1"), "--choix", "A"]), 2)
-
-    def test_octets_tronques(self):
-        with open(self.chemin("board"), "ab") as f:
-            f.write(b'{"a": [1, 2\xff\xfe')
-        self.assertEqual(cli(["tally", "--dossier", self.dossier]), 2)
-        self.assertFalse(auditer(self.dossier).succes)
-
-    def test_bulletin_hors_groupe_et_inconnu_exclus(self):
-        bordereau = P.Bordereau(self.chemin("board"), self.election["id"])
-        bulletin = json.loads(self.lignes()[0])
-        faux = contenu_sans(bulletin, "h")
-        faux["num"] = bordereau.nb_lignes
-        faux["a"] = [self.dom.p - 1] + faux["a"][1:]
-        bordereau.ajouter(faux)
-        inconnu = dict(faux, electeur="X", num=bordereau.nb_lignes)
-        bordereau.ajouter(inconnu)
-        resultat, _ = P.tally(self.dossier, journal=silence)
-        motifs = [e["motif"] for e in resultat["exclusions"]]
-        self.assertTrue(any("hors du groupe" in m for m in motifs))
-        self.assertTrue(any("non inscrit" in m for m in motifs))
-        self.assertEqual(resultat["T"], [0, 2, 2])
+    def test_aucun_bulletin(self):
+        self.assertEqual(self.depouiller()["T"], [0, 0])
 
     def test_choix_inconnu(self):
-        self.assertEqual(cli(["vote", "--dossier", self.dossier, "--cles", self.cle("E1"), "--choix", "Z"]), 2)
+        with self.assertRaisesRegex(ErreurVeriVote, "choix inconnu"):
+            self.voter("E1", "PEUT-ETRE")
 
-    def test_fichier_absent(self):
-        self.assertEqual(cli(["audit", "--dossier", os.path.join(self.dossier, "inexistant")]), 1)
+    def test_chaque_incident_a_le_bon_motif(self):
+        """On joue chaque incident du simulateur et on lit le motif d'exclusion publié."""
+        motifs = {"signature_invalide": "signature invalide", "contenu_altere": "signature invalide",
+                  "hors_groupe": "chiffré hors du groupe", "inconnu": "électeur non inscrit",
+                  "rejeu": "numéro incohérent (bulletin recopié ou déplacé)",
+                  "malforme": "format invalide (types)", "autre_election": "bulletin d'une autre élection"}
+        self.assertEqual(set(motifs) | {"doublon"}, set(INCIDENTS))
+        self.voter("E1", "OUI")                                 # ligne 0, valable
+        bordereau = Bordereau(self.chemins.board, self.election["id"])
+        ancien = {k: v for k, v in bulletins(self)[0].items() if k != "h"}
+        cles, drbg = lire_json(self.chemins.electeur("E2")), nouveau_drbg("demo")
+        for incident in motifs:
+            num = bordereau.nb_lignes
+            if incident in ("signature_invalide", "contenu_altere", "hors_groupe"):
+                bulletin = creer_bulletin(self.election, self.dom, cles, 1, num, drbg)
+                bordereau.ajouter(abimer(incident, bulletin, self.dom, cles))
+            else:
+                bordereau.ajouter(fabriquer_parasite(incident, self.election, self.dom, cles,
+                                                     ancien, num, drbg))
+        resultat = self.depouiller()
+        self.assertEqual([e["motif"] for e in resultat["exclusions"]], list(motifs.values()))
+        self.assertEqual(resultat["T"], [0, 1])
+        self.assertTrue(auditer(self.chemins).succes)
+
+    def test_bulletin_qui_chiffre_5(self):
+        """Limite connue : on détecte le bulletin truqué par la somme, sans savoir lequel."""
+        cles, drbg = lire_json(self.chemins.electeur("E1")), nouveau_drbg("demo")
+        self.voter("E2", "NON")
+        bulletin = creer_bulletin(self.election, self.dom, cles, 1, 1, drbg)
+        bulletin["b"][1] = bulletin["b"][1] * self.dom.g % self.dom.p       # 1 + 1 = 2 voix
+        from verivote.formats import signer_json
+        Bordereau(self.chemins.board, self.election["id"]).ajouter(signer_json(self.dom, cles["x"], bulletin))
+        self.assertEqual(self.depouiller()["T"], [1, 2])
+        self.assertIn(("ÉCHEC", "PV : somme des voix"), [c[:2] for c in auditer(self.chemins).controles])
+
+
+class TestTroisChoix(AvecElection):
+    choix = ["ROUGE", "VERT", "BLEU"]
+
+    def test_trois_choix(self):
+        for nom, choix in (("E1", "BLEU"), ("E2", "ROUGE"), ("E3", "BLEU")):
+            self.voter(nom, choix)
+        self.assertEqual(self.depouiller()["T"], [1, 0, 2])
+        self.assertTrue(auditer(self.chemins).succes)
+
+
+def bulletins(test):
+    return verifier_chaine(lire_lignes(test.chemins.board), test.election["id"])[0]
+
+
+class TestBordereau(AvecElection):
+    def test_ajout_seul_et_recu(self):
+        self.voter("E1", "OUI")
+        avant = lire_octets(self.chemins.board)
+        _, recu, _ = self.voter("E2", "NON")
+        apres = lire_octets(self.chemins.board)
+        self.assertTrue(apres.startswith(avant))
+        _, h = verifier_chaine(lire_lignes(self.chemins.board), self.election["id"])
+        self.assertEqual(h.hex(), recu)
+
+    def test_vote_refuse_si_chaine_rompue(self):
+        self.voter("E1", "OUI")
+        self.voter("E2", "OUI")
+        lignes = lire_lignes(self.chemins.board)
+        ecrire_octets(self.chemins.board, lignes[1] + b"\n")
+        with self.assertRaisesRegex(ErreurVeriVote, "chaîne rompue à la ligne 0"):
+            self.voter("E3", "OUI")
+
+    def test_ligne_illisible(self):
+        self.voter("E1", "OUI")
+        ecrire_octets(self.chemins.board, lire_octets(self.chemins.board)[:50])
+        with self.assertRaisesRegex(ErreurVeriVote, "ligne 0"):
+            self.voter("E2", "OUI")
+
+    def test_forme_canonique(self):
+        self.assertEqual(canon({"b": 1, "a": [2, 3]}), b'{"a":[2,3],"b":1}')
+
+
+class TestArchivage(AvecElection):
+    def test_restitution(self):
+        self.voter("E1", "OUI")
+        self.depouiller()
+        archiver(self.chemins, muet)
+        sortie = self.dossier + "/sortie"
+        extraire_archive(self.chemins, self.chemins.cle_archive, sortie, muet)
+        for nom in ("board.jsonl", "resultat.json"):
+            self.assertEqual(lire_octets(sortie + "/" + nom), lire_octets(self.dossier + "/" + nom))
+
+    def test_chiffrement_authentifie(self):
+        cle, nonce = os.urandom(16), os.urandom(8)
+        donnees = chiffrer_authentifie(cle, nonce, b"bonjour")
+        self.assertEqual(dechiffrer_authentifie(cle, donnees), b"bonjour")
+        for i in range(len(donnees)):
+            abime = bytearray(donnees)
+            abime[i] ^= 1
+            with self.assertRaises(ErreurVeriVote):
+                dechiffrer_authentifie(cle, bytes(abime))
+
+
+class TestSimulation(unittest.TestCase):
+    def test_beaucoup_d_incidents(self):
+        with tempfile.TemporaryDirectory() as dossier:
+            succes, rapport, _ = simuler(Chemins(dossier + "/s"), 30, 0.7, graine="test", afficher=muet)
+            self.assertTrue(succes, rapport.texte())
+            # on peut relancer dans le même dossier, mais pas dans celui de quelqu'un d'autre
+            self.assertTrue(simuler(Chemins(dossier + "/s"), 2, 0, afficher=muet)[0])
+            with self.assertRaisesRegex(ErreurVeriVote, "contient déjà"):
+                simuler(Chemins(dossier), 2, 0, afficher=muet)
+
+    def test_scenario_rejouable(self):
+        """Même graine : mêmes votes, mêmes incidents. Autre graine : autre scénario."""
+        def jouer(graine):
+            with tempfile.TemporaryDirectory() as dossier:
+                chemins = Chemins(dossier)
+                simuler(chemins, 20, 0.5, graine=graine, afficher=muet)
+                pv = lire_json(chemins.resultat)
+                return pv["T"], pv["exclusions"]
+        self.assertEqual(jouer("soutenance"), jouer("soutenance"))
+        self.assertNotEqual(jouer("soutenance"), jouer("autre"))
+
+    def test_sans_pow(self):
+        """Toute l'élection fonctionne avec NOTRE exponentiation."""
+        bloc1.UTILISER_POW = False
+        try:
+            with tempfile.TemporaryDirectory() as dossier:
+                self.assertTrue(simuler(Chemins(dossier), 5, 0.3, afficher=muet)[0])
+        finally:
+            bloc1.UTILISER_POW = True
 
 
 if __name__ == "__main__":

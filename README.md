@@ -1,59 +1,71 @@
-# VeriVote-GS — vote électronique vérifiable (GS15, A2026)
+# VeriVote-GS15 : vote électronique vérifiable
 
-Plateforme de vote homomorphe : bulletins chiffrés par ElGamal-GS exponentiel, signés par DSA-GS,
-chaînés par HASH-GS dans un bordereau public, dépouillés sans jamais déchiffrer un bulletin
-individuel, archivés par AES-GS-CTR + Rabin-GS, et entièrement ré-auditables par n'importe qui.
+Projet GS15 (automne 2026). Les bulletins sont chiffrés avec ElGamal, signés avec DSA et rangés dans une
+urne publique chaînée par hachage. On additionne les votes **sans jamais déchiffrer un bulletin**, et
+n'importe qui peut tout revérifier avec la commande `audit`.
 
-Aucune bibliothèque cryptographique : tout est implémenté dans `libgs15.py` (Python 3.10+, bibliothèque
-standard uniquement).
+Python 3.10 ou plus, bibliothèque standard uniquement. Aucune bibliothèque de cryptographie : tout est
+écrit dans `blocs/`.
 
-## Arborescence
+**Pour comprendre le projet et le code : [docs/Documentation_VeriVote.pdf](docs/Documentation_VeriVote.pdf).**
+
+## Organisation
 
 ```
-libgs15.py            socle cryptographique (blocs 1 à 7 + bonus)
-verivote/             protocole et application
-  __main__.py           interface en ligne de commande (python -m verivote ...)
-  formats.py            JSON canonique, validation des entrées, signatures d'objets
-  protocole.py          phases 1 à 5 : setup, vote, bordereau, dépouillement, archivage
-  audit.py              phase 6 : audit complet (verdict OK / ECHEC + cause)
-  simulation.py         simulation avec événements adverses et statistiques de temps
-tests/                un module de tests par primitive + protocole (71 tests)
-attaques/             laboratoires d'attaque 1 à 4 (+ 5 : analyse Rabin)
-docs/                 documentation détaillée (Documentation_VeriVote.pdf) et son générateur
-data/                 fichiers d'une élection (créés par setup)
+blocs/                    la cryptographie, un fichier par bloc du sujet
+  bloc1_arithmetique.py     pgcd, inverse, exponentiation, Miller-Rabin
+  bloc2_aes.py              AES-GS-128, modes CTR, CBC, ECB
+  bloc3_hachage.py          HASH-GS, HMAC-GS
+  bloc4_alea.py             KDF-GS, DRBG-GS
+  bloc5_elgamal.py          ElGamal exponentiel, BSGS, preuve de Chaum-Pedersen
+  bloc6_rabin.py            enveloppe de la clé d'archive
+  bloc7_dsa.py              signature
+libgs15.py                rassemble les 7 blocs
+verivote/                 l'élection, un fichier par phase
+  formats.py                fichiers JSON, vérification des entrées, signatures
+  phase1_creation.py ... phase6_audit.py
+  simulation.py             élection automatique avec incidents
+  __main__.py               ligne de commande
+gsaudit.py                raccourci vers l'audit
+attaques/                 attaques 1 à 4, analyses 5 (Rabin) et 6 (DRBG), bonus image
+tests/  lancer_tests.py   tests automatiques
+docs/                     PDF explicatif, ses textes et son générateur
+data/                     fichiers d'une élection (créés par setup, jamais versionnés)
 ```
 
 ## Utilisation
 
 ```
-python -m verivote setup --question "Approuvez-vous le projet ?" --electeurs electeurs.json --demo
-python -m verivote keygen --id E6                      # inscrire un électeur supplémentaire
-python -m verivote vote --cles data/cles/E1.json --choix OUI
-python -m verivote tally
-python -m verivote archive
-python -m verivote audit --cle-archive data/secrets/archive_rabin.json
-python -m verivote ouvrir-archive --cle-archive data/secrets/archive_rabin.json
-python -m verivote simulate --electeurs 25 --erreur 0.1 [--production] [--graine abc]
+python -m verivote setup --question "Approuvez-vous le projet ?" --nb-electeurs 5 --dossier data/oral
+python -m verivote vote --election data/oral/election.json --cles data/oral/cles/E1.json --choix OUI
+python -m verivote tally --election data/oral/election.json
+python -m verivote archive --election data/oral/election.json
+python gsaudit.py --dossier data/oral --cle-archive data/oral/secrets/archive_rabin.json
+python -m verivote simulate --help
 ```
 
-`--demo` : p de 128 bits (rapide) ; `--production` : p de 1024 bits, Rabin et DRBG de 1024 bits.
-Codes de retour : 0 succès, 1 audit/simulation en échec, 2 erreur (avec diagnostic).
+Autres commandes : `keygen` (inscrire un électeur) et `ouvrir-archive`. `--demo` utilise p de 128 bits
+(rapide), `--production` p de 1024 bits. Codes de retour : 0 = succès, 1 = audit ou simulation en échec,
+2 = erreur.
 
 ## Tests et attaques
 
 ```
-python -m unittest discover -s tests -v
+python lancer_tests.py
 python -m attaques.attaque1_nonce_dsa
-python -m attaques.attaque2_anniversaires --bits 32
-python -m attaques.attaque3_graine_faible --bits 16        (--bits 20 : version du sujet, ~5-10 min)
+python -m attaques.attaque2_anniversaires
+python -m attaques.attaque3_graine_faible          (--bits 20 : version du sujet, 1 à 3 minutes)
 python -m attaques.attaque4_bordereau
-python -m attaques.attaque5_rabin_sans_reduction
+python -m attaques.analyse5_rabin
+python -m attaques.analyse6_drbg
+python -m attaques.bonus_image
+python docs/generer_documentation.py               (refait le PDF ; demande Chrome ou Edge)
 ```
 
-## Ressources
+## Ressources et usage de l'IA
 
-Sujet GS15 (R. Cogranne) ; FIPS-197 (AES, vecteur de validation) ; FIPS-186 (DSA) ;
-Menezes, van Oorschot, Vanstone, *Handbook of Applied Cryptography* (ch. 4 Miller-Rabin, ch. 8 Rabin,
-ch. 9 Matyas-Meyer-Oseas, ch. 5 BBS) ; Chaum & Pedersen (1992) ; Cramer, Gennaro, Schoenmakers (1997)
-pour le vote homomorphe. Code écrit avec l'aide d'une IA générative (Claude, Anthropic), comme
-l'autorise le sujet — à mentionner dans le rapport.
+Sujet GS15 ; FIPS-197 (AES) ; FIPS-186 (DSA) ; RFC 6979 ; Menezes, van Oorschot et Vanstone, *Handbook of
+Applied Cryptography* ; Chaum et Pedersen (1992) ; Cramer, Gennaro et Schoenmakers (1997).
+
+Le code et la documentation ont été écrits avec l'aide d'une IA générative (Claude, Anthropic). Le sujet
+l'autorise à condition de le déclarer : à reprendre dans le rapport.

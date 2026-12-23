@@ -1,60 +1,63 @@
 """
-Attaque 2 -- Paradoxe des anniversaires sur HASH-GS tronque a b bits (32 par defaut).
+ATTAQUE 2 - Paradoxe des anniversaires.
 
-On hache des messages distincts et on range les empreintes tronquees dans une table ;
-on s'arrete a la premiere collision. Esperance du nombre d'essais : sqrt(pi/2 * 2^b) ~ 1,25 * 2^(b/2),
-a comparer a sqrt(2^32) = 65 536 pour b = 32.
+On garde seulement `bits` bits de l'empreinte et on hache des messages jusqu'à en
+trouver deux qui donnent la même valeur. Il suffit d'environ racine(2^bits) essais.
+
+Le sujet écrit "320 bits" puis compare à racine(2^32) : on lit donc 32 bits (HASH-GS
+ne produit de toute façon que 128 bits).
 """
 
 import argparse
 import math
 import time
 
-import attaques  # noqa: F401
 from libgs15 import hash_gs, octets_vers_entier
 
 
-def chercher_collision(bits, prefixe=b"VeriVote-"):
-    """Renvoie (message1, message2, empreinte tronquee, nombre d'essais)."""
-    vus = {}
-    essai = 0
+def empreinte_tronquee(message, bits):
+    """Les `bits` premiers bits de l'empreinte."""
+    return octets_vers_entier(hash_gs(message)) >> (128 - bits)
+
+
+def chercher_collision(bits, prefixe):
+    """Renvoie (message1, message2, nombre d'essais)."""
+    deja_vus = {}
+    essais = 0
     while True:
-        message = prefixe + str(essai).encode()
-        tronque = octets_vers_entier(hash_gs(message)) >> (128 - bits)   # b bits de poids fort
-        if tronque in vus:
-            return vus[tronque], message, tronque, essai + 1
-        vus[tronque] = message
-        essai += 1
+        message = b"%s-%d" % (prefixe, essais)
+        essais += 1
+        empreinte = empreinte_tronquee(message, bits)
+        if empreinte in deja_vus:
+            return deja_vus[empreinte], message, essais
+        deja_vus[empreinte] = message
 
 
-def main(argv=None):
-    parseur = argparse.ArgumentParser(description="Collision sur HASH-GS tronque")
+def main(arguments=None):
+    parseur = argparse.ArgumentParser(description="Attaque 2 : paradoxe des anniversaires")
     parseur.add_argument("--bits", type=int, default=32)
-    parseur.add_argument("--repetitions", type=int, default=1, help="nombre de collisions a chercher (moyenne)")
-    args = parseur.parse_args(argv)
+    parseur.add_argument("--repetitions", type=int, default=1)
+    options = parseur.parse_args(arguments)
+    bits = options.bits
 
-    attendu = math.sqrt(math.pi / 2 * 2 ** args.bits)
-    essais_total, duree_totale = 0, 0.0
-    for rep in range(args.repetitions):
-        debut = time.perf_counter()
-        m1, m2, tronque, essais = chercher_collision(args.bits, prefixe=b"VeriVote-%d-" % rep)
-        duree = time.perf_counter() - debut
-        essais_total += essais
-        duree_totale += duree
-        print("Collision %d : %r et %r -> %0*x (%d essais, %.1f s)"
-              % (rep + 1, m1, m2, (args.bits + 3) // 4, tronque, essais, duree))
-        assert m1 != m2 and hash_gs(m1) != hash_gs(m2)
-    moyenne = essais_total / args.repetitions
-    cout_hash = duree_totale / essais_total
-    print("\nEssais moyens : %.0f ; sqrt(2^%d) = %.0f ; esperance sqrt(pi/2 . 2^%d) = %.0f"
-          % (moyenne, args.bits, 2 ** (args.bits / 2), args.bits, attendu))
-    print("Cout mesure d'un hachage : %.1f microsecondes" % (cout_hash * 1e6))
+    total, debut = 0, time.perf_counter()
+    for i in range(options.repetitions):
+        m1, m2, essais = chercher_collision(bits, b"message%d" % i)
+        total += essais
+        print("Collision après %d essais : %s et %s -> %0*x"
+              % (essais, m1.decode(), m2.decode(), (bits + 3) // 4, empreinte_tronquee(m1, bits)))
+    duree = time.perf_counter() - debut
+
+    print("Moyenne mesurée            : %.0f essais" % (total / options.repetitions))
+    print("racine(2^%d)               : %.0f" % (bits, math.sqrt(2 ** bits)))
+    print("Théorie, 1,25*racine(2^%d) : %.0f" % (bits, math.sqrt(math.pi / 2 * 2 ** bits)))
+    par_essai = duree / total
+    print("Coût d'un essai            : %.0f microsecondes" % (1e6 * par_essai))
+    print("À cette vitesse :")
     for b in (64, 128, 256):
-        essais = 2 ** (b / 2)
-        print("  empreinte de %3d bits : ~2^%d hachages ~ %.2e s ~ %.2e annees (a cette vitesse)"
-              % (b, b // 2, essais * cout_hash, essais * cout_hash / 3.15e7))
-    print("=> pour 128 bits de securite face aux collisions il faut des empreintes de 256 bits ;")
-    print("   HASH-GS (128 bits) n'offre que 64 bits de securite en collision.")
+        print("   empreinte de %3d bits : 2^%-3d essais, soit %.1e années"
+              % (b, b // 2, 2 ** (b / 2) * par_essai / 31557600))
+    return m1, m2
 
 
 if __name__ == "__main__":

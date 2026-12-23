@@ -1,109 +1,105 @@
 """
-Attaque 3 -- Graine faible du DRBG.
+ATTAQUE 3 - Graine trop petite.
 
-Scenario : l'appareil d'un electeur ("VICTIME") ensemence son DRBG-GS avec un nonce tire dans
-un espace de 2^b valeurs seulement (b = 20 dans le sujet). Avec ce DRBG il genere sa cle DSA x
-puis chiffre son bulletin (alea r). Le module de Blum n est public.
-
-L'attaquant connait y = g^x (registre public). Pour chaque graine candidate il rejoue le DRBG,
-calcule x' et teste g^x' = y. Une fois la graine trouvee, il PREDIT toute la suite :
-  * les alea r du bulletin  -> il dechiffre le vote : b / h^r = g^v  (secret du vote brise) ;
-  * la cle x                -> il forge un nouveau bulletin signe, compte comme "dernier bulletin".
-L'audit reste vert : cryptographiquement, le faux bulletin est indiscernable d'un vrai.
+L'appareil de la victime choisit sa graine parmi 2^20 valeurs seulement. Il produit,
+dans cet ordre : un nonce de 8 octets rendu public, la clé de signature, puis les
+aléas du bulletin. L'attaquant essaie toutes les graines jusqu'à retrouver le nonce
+public ; il peut alors rejouer TOUTE la suite.
 """
 
 import argparse
-import json
 import os
-import shutil
 import tempfile
 import time
 
-import attaques  # noqa: F401
-from libgs15 import DRBGGS, entier_vers_octets, expmod, generer_module_blum, inverse_mod
-from verivote import protocole as P
-from verivote.audit import auditer
-from verivote.formats import ecrire_json, lire_json
+from libgs15 import DRBG, entier_vers_octets, generer_blum, inverse_mod, octets_vers_entier, puissance
+from verivote.formats import Chemins, ecrire_json, lire_json
+from verivote.phase1_creation import certifier, creer_cles_electeur, creer_election
+from verivote.phase2_vote import creer_bulletin, voter
+from verivote.phase3_bordereau import Bordereau
+from verivote.phase4_depouillement import depouiller
+from verivote.phase5_archivage import archiver
+from verivote.phase6_audit import auditer
 
 
-def graine_faible(valeur):
-    return entier_vers_octets(valeur, 3)          # nonce de 3 octets (< 2^24)
+def muet(*_):
+    """Remplace print quand on ne veut pas d'affichage."""
 
 
-def main(argv=None):
-    parseur = argparse.ArgumentParser(description="Graine faible du DRBG-GS")
-    parseur.add_argument("--bits", type=int, default=16, help="taille de l'espace des graines (sujet : 20)")
-    args = parseur.parse_args(argv)
-    taille_espace = 1 << args.bits
+def drbg_faible(n, valeur):
+    """Le générateur de l'appareil défectueux : une graine de 3 octets seulement."""
+    return DRBG(n, nonce=entier_vers_octets(valeur, 3))
 
-    dossier = tempfile.mkdtemp(prefix="attaque3_")
-    try:
-        silence = lambda *a: None  # noqa: E731
-        election, dom, _ = P.setup("Referendum", ["NON", "OUI"], ["E1", "E2", "E3"], dossier, journal=silence)
-        n_blum, _, _ = generer_module_blum(256)            # module public du DRBG des appareils
 
-        # ---------- la victime : DRBG ensemence avec une graine faible
-        secret = int.from_bytes(os.urandom(4), "big") % taille_espace
-        drbg_victime = DRBGGS(n=n_blum, nonce=graine_faible(secret))
-        cle = P.generer_cle_electeur(election, dom, "VICTIME", drbg_victime)
-        autorite = lire_json(P.chemin(dossier, "autorite"), "autorite")
-        registre = lire_json(P.chemin(dossier, "registre"), "registre")
-        registre["electeurs"].append(P.certifier(election, dom, autorite["x"], "VICTIME", cle["y"]))
-        ecrire_json(P.chemin(dossier, "registre"), registre)
-        bordereau = P.Bordereau(P.chemin(dossier, "board"), election["id"])
-        bulletin = P.creer_bulletin(election, dom, cle, 1, bordereau.nb_lignes, drbg_victime)  # vote OUI
-        num_victime, _ = bordereau.ajouter(bulletin)
-        for e, c in (("E1", "NON"), ("E2", "NON"), ("E3", "OUI")):
-            P.vote(dossier, P.chemin_cle_electeur(dossier, e), c, journal=silence)
-        print("Election demo creee ; la victime a vote (ligne %d). Espace des graines : 2^%d."
-              % (num_victime, args.bits))
+def retrouver_graine(n, nonce_public, bits):
+    """Essaie toutes les graines. Renvoie (graine, nombre d'essais)."""
+    for valeur in range(2 ** bits):
+        if drbg_faible(n, valeur).octets(8) == nonce_public:
+            return valeur, valeur + 1
+    raise ValueError("graine introuvable")
 
-        # ---------- l'attaquant : force brute sur la graine
-        y_cible = cle["y"]
+
+def dechiffrer_avec_r(bulletin, election, dom, drbg):
+    """Rejoue les aléas r du bulletin et retrouve le choix de l'électeur."""
+    choix = None
+    for j, nom in enumerate(election["choix"]):
+        r = drbg.entier(1, dom.q - 1)                       # même tirage que creer_bulletin
+        masque = puissance(election["h"], r, dom.p)
+        if bulletin["b"][j] * inverse_mod(masque, dom.p) % dom.p == dom.g:       # g^1
+            choix = nom
+    return choix
+
+
+def main(arguments=None):
+    parseur = argparse.ArgumentParser(description="Attaque 3 : graine faible du DRBG")
+    parseur.add_argument("--bits", type=int, default=14,
+                         help="taille de l'espace des graines (20 dans le sujet : quelques minutes)")
+    options = parseur.parse_args(arguments)
+
+    with tempfile.TemporaryDirectory() as dossier:
+        chemins = Chemins(dossier)
+        election, dom, _ = creer_election(chemins, "Pour ou contre ?", ["NON", "OUI"],
+                                          ["E1", "E2"], afficher=muet)
+        n, _, _ = generer_blum(256)                         # module public des appareils
+
+        # La victime
+        secret = octets_vers_entier(os.urandom(3)) % 2 ** options.bits
+        appareil = drbg_faible(n, secret)
+        nonce_public = appareil.octets(8)
+        cles = creer_cles_electeur(election, dom, "VICTIME", appareil)
+        registre = lire_json(chemins.registre)
+        x_autorite = lire_json(chemins.autorite)["x"]
+        registre["electeurs"].append(certifier(election, dom, x_autorite, "VICTIME", cles["y"]))
+        ecrire_json(chemins.registre, registre)
+        bulletin = creer_bulletin(election, dom, cles, 1, 0, appareil)
+        Bordereau(chemins.board, election["id"]).ajouter(bulletin)
+        voter(chemins, chemins.electeur("E1"), "NON", muet)
+        voter(chemins, chemins.electeur("E2"), "OUI", muet)
+        print("La victime a voté OUI. Vrai résultat : NON = 1, OUI = 2")
+
+        # L'attaquant : il ne connaît que n, nonce_public et les fichiers publics
         debut = time.perf_counter()
-        trouvee = None
-        for candidat in range(taille_espace):
-            essai = DRBGGS(n=n_blum, nonce=graine_faible(candidat))
-            x = essai.entier_aleatoire(2, dom.q - 1)          # meme tirage que dsa_generer_cles
-            if expmod(dom.g, x, dom.p) == y_cible:
-                trouvee = candidat
-                break
+        graine, essais = retrouver_graine(n, nonce_public, options.bits)
         duree = time.perf_counter() - debut
-        nb_essais = (trouvee if trouvee is not None else taille_espace) + 1
-        cout = duree / nb_essais
-        print("Graine retrouvee : %s apres %d essais en %.1f s (%.0f microsecondes/essai)"
-              % (trouvee, nb_essais, duree, cout * 1e6))
-        print("Cout pire cas : 2^20 -> %.0f s ; 2^32 -> %.1f jours ; 2^128 -> hors de portee"
-              % (cout * 2 ** 20, cout * 2 ** 32 / 86400))
-        if trouvee is None:
-            return
-
-        # ---------- prediction de la suite : x puis les r du bulletin
-        rejeu = DRBGGS(n=n_blum, nonce=graine_faible(trouvee))
-        x_vole = rejeu.entier_aleatoire(2, dom.q - 1)
-        ligne = json.loads(P.lire_lignes_board(P.chemin(dossier, "board"))[num_victime])
-        vote_devine = None
-        for j in range(len(election["choix"])):
-            r = rejeu.entier_aleatoire(1, dom.q - 1)          # meme ordre que creer_bulletin
-            assert expmod(dom.g, r, dom.p) == ligne["a"][j]
-            g_v = ligne["b"][j] * inverse_mod(expmod(election["h"], r, dom.p), dom.p) % dom.p
-            if g_v == dom.g:
-                vote_devine = election["choix"][j]
-        print("Alea r predits = a du bulletin : OK ; vote de la victime dechiffre : %s" % vote_devine)
-
-        # ---------- falsification : nouveau bulletin signe avec la cle volee
-        cle_volee = dict(cle, x=x_vole)
-        faux = P.creer_bulletin(election, dom, cle_volee, 0, bordereau.nb_lignes, DRBGGS(n=n_blum))
-        P.Bordereau(P.chemin(dossier, "board"), election["id"]).ajouter(faux)
-        resultat, _ = P.tally(dossier, journal=silence)
-        print("Bulletin forge (NON) depose au nom de VICTIME -> resultat NON=%d, OUI=%d" % tuple(resultat["T"]))
-        rapport = auditer(dossier)
-        print("Audit apres falsification : %s (attaque indetectable cryptographiquement)"
-              % ("REUSSI" if rapport.succes else "ECHEC"))
-        print("\nParade : graine d'au moins 128 bits d'entropie (os.urandom), re-seed regulier,")
-        print("et ne jamais deriver cle de signature et alea de chiffrement d'un meme flux faible.")
-    finally:
-        shutil.rmtree(dossier, ignore_errors=True)
+        print("1. Graine retrouvée après %d essais en %.1f s : %s" % (essais, duree, graine == secret))
+        print("   Coût : %.0f microsecondes par essai ; 2^20 = %.0f s au pire ; 2^128 = %.0e années"
+              % (1e6 * duree / essais, 2 ** 20 * duree / essais,
+                 2 ** 128 * duree / essais / 31557600))
+        rejeu = drbg_faible(n, graine)
+        rejeu.octets(8)
+        cles_volees = creer_cles_electeur(election, dom, "VICTIME", rejeu)
+        print("2. Clé de signature prédite : %s" % (cles_volees["y"] == cles["y"]))
+        print("3. Vote secret lu : %s" % dechiffrer_avec_r(bulletin, election, dom, rejeu))
+        bordereau = Bordereau(chemins.board, election["id"])
+        bordereau.ajouter(creer_bulletin(election, dom, cles_volees, 0, bordereau.nb_lignes, rejeu))
+        resultat, _ = depouiller(chemins, muet)
+        archiver(chemins, muet)
+        print("4. Bulletin NON forgé et déposé. Résultat publié : NON = %d, OUI = %d"
+              % tuple(resultat["T"]))
+        print("   Audit : %s <- la fausse signature est parfaite, rien ne la distingue"
+              % ("RÉUSSI" if auditer(chemins).succes else "EN ÉCHEC"))
+        print("Parade : une graine de 32 octets fournie par le système (os.urandom).")
+        return resultat["T"] == [2, 1]
 
 
 if __name__ == "__main__":

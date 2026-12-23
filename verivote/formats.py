@@ -1,146 +1,169 @@
 """
-Formats de fichiers, encodage canonique, validation des entrees et signatures d'objets JSON.
+Outils communs à toutes les phases : fichiers, JSON, vérification des entrées,
+signature d'objets JSON, mesure du temps.
 
-Toute donnee signee ou hachee est d'abord mise sous FORME CANONIQUE :
-JSON avec cles triees, separateurs "," et ":" sans espace, ASCII pur. Deux implementations
-conformes produisent donc exactement les memes octets, donc les memes empreintes/signatures.
+Règle de robustesse du projet : une entrée incorrecte (fichier absent, JSON tronqué,
+entier hors bornes...) provoque une ErreurVeriVote avec une phrase claire, jamais un
+plantage de Python.
 """
 
 import json
 import os
+import time
+from contextlib import contextmanager
 
-from libgs15 import ErreurGS, dsa_signer, dsa_verifier
+from libgs15 import dsa_signer, dsa_verifier
 
 
 class ErreurVeriVote(Exception):
-    """Erreur applicative avec un diagnostic lisible (jamais de plantage brut)."""
+    """Erreur de l'application, avec un message compréhensible par l'utilisateur."""
 
 
-# ----------------------------------------------------------------------------- encodage
+# ---------------------------------------------------------------------------
+# Où sont les fichiers d'une élection ?
+# ---------------------------------------------------------------------------
 
-def canon(obj):
-    """Encodage canonique d'un objet JSON en octets (cles triees, sans espaces, ASCII)."""
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+class Chemins:
+    """Emplacements des fichiers. Chaque fichier public peut être choisi séparément."""
+
+    def __init__(self, dossier=None, election=None, registre=None, board=None,
+                 resultat=None, archive=None, archivage=None):
+        if dossier is None:         # par défaut : le dossier d'election.json, sinon data/
+            dossier = os.path.dirname(election) if election else "data"
+        self.dossier = dossier
+        # fichiers publics
+        self.election = election or os.path.join(dossier, "election.json")
+        self.registre = registre or os.path.join(dossier, "registre.json")
+        self.board = board or os.path.join(dossier, "board.jsonl")
+        self.resultat = resultat or os.path.join(dossier, "resultat.json")
+        self.archive = archive or os.path.join(dossier, "archive.bin")
+        self.archivage = archivage or os.path.join(dossier, "archivage.json")
+        # fichiers secrets (dans la réalité, chacun serait chez son propriétaire)
+        self.autorite = os.path.join(dossier, "secrets", "autorite.json")
+        self.cle_archive = os.path.join(dossier, "secrets", "archive_rabin.json")
+
+    def scrutateur(self, numero):
+        return os.path.join(self.dossier, "secrets", "scrutateur_%d.json" % numero)
+
+    def electeur(self, nom):
+        return os.path.join(self.dossier, "cles", "%s.json" % nom)
 
 
-def contenu_sans(obj, *champs):
-    """Copie superficielle de obj sans les champs indiques (ex. la signature elle-meme)."""
-    return {k: v for k, v in obj.items() if k not in champs}
+# ---------------------------------------------------------------------------
+# Lecture et écriture
+# ---------------------------------------------------------------------------
+
+def canon(objet):
+    """Forme canonique : clés triées, aucun espace. Un objet = une seule suite d'octets."""
+    return json.dumps(objet, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
-# ----------------------------------------------------------------------------- fichiers
+def sans(objet, *champs):
+    """Copie d'un dictionnaire sans certains champs."""
+    return {cle: valeur for cle, valeur in objet.items() if cle not in champs}
 
-def lire_json(chemin, quoi):
-    """Lit un fichier JSON ; toute erreur devient une ErreurVeriVote explicite."""
+
+def lire_octets(chemin):
     try:
-        with open(chemin, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with open(chemin, "rb") as fichier:
+            return fichier.read()
     except FileNotFoundError:
-        raise ErreurVeriVote("%s : fichier introuvable (%s)" % (quoi, chemin))
+        raise ErreurVeriVote("fichier introuvable : %s" % chemin)
+    except OSError as erreur:
+        raise ErreurVeriVote("lecture impossible : %s (%s)" % (chemin, erreur))
+
+
+def decoder_json(octets, quoi):
+    """Octets -> objet Python. `quoi` sert à désigner la donnée dans le message d'erreur."""
+    try:
+        return json.loads(octets.decode("utf-8"))
     except UnicodeDecodeError:
-        raise ErreurVeriVote("%s : fichier non UTF-8 / octets invalides (%s)" % (quoi, chemin))
-    except json.JSONDecodeError as e:
-        raise ErreurVeriVote("%s : JSON invalide (%s, ligne %d colonne %d)" % (quoi, e.msg, e.lineno, e.colno))
-    except OSError as e:
-        raise ErreurVeriVote("%s : lecture impossible (%s)" % (quoi, e))
+        raise ErreurVeriVote("%s : octets illisibles (pas de l'UTF-8)" % quoi)
+    except (ValueError, RecursionError):
+        raise ErreurVeriVote("%s : JSON invalide (tronqué ou altéré)" % quoi)
 
 
-def ecrire_json(chemin, obj):
-    """Ecrit un JSON lisible (cles triees, indentation) ; le dossier est cree si besoin."""
-    dossier = os.path.dirname(chemin)
-    if dossier:
-        os.makedirs(dossier, exist_ok=True)
-    with open(chemin, "w", encoding="utf-8") as f:
-        json.dump(obj, f, sort_keys=True, indent=1, ensure_ascii=False)
-        f.write("\n")
-
-
-def lire_octets(chemin, quoi):
-    try:
-        with open(chemin, "rb") as f:
-            return f.read()
-    except FileNotFoundError:
-        raise ErreurVeriVote("%s : fichier introuvable (%s)" % (quoi, chemin))
-    except OSError as e:
-        raise ErreurVeriVote("%s : lecture impossible (%s)" % (quoi, e))
+def lire_json(chemin):
+    return decoder_json(lire_octets(chemin), chemin)
 
 
 def ecrire_octets(chemin, donnees):
-    dossier = os.path.dirname(chemin)
-    if dossier:
-        os.makedirs(dossier, exist_ok=True)
-    with open(chemin, "wb") as f:
-        f.write(donnees)
+    os.makedirs(os.path.dirname(chemin) or ".", exist_ok=True)
+    with open(chemin, "wb") as fichier:
+        fichier.write(donnees)
 
 
-# ----------------------------------------------------------------------------- validation
-
-def est_entier(v):
-    """Vrai entier JSON (en Python, True/False sont des int : on les exclut)."""
-    return isinstance(v, int) and not isinstance(v, bool)
+def ecrire_json(chemin, objet):
+    ecrire_octets(chemin, json.dumps(objet, sort_keys=True, indent=1).encode("ascii") + b"\n")
 
 
-def exiger_dict(obj, quoi):
-    if not isinstance(obj, dict):
-        raise ErreurVeriVote("%s : objet JSON attendu" % quoi)
-    return obj
+# ---------------------------------------------------------------------------
+# Vérification des entrées
+# ---------------------------------------------------------------------------
+
+def exiger(condition, message):
+    """Si la condition est fausse, on s'arrête avec ce message."""
+    if not condition:
+        raise ErreurVeriVote(message)
 
 
-def exiger_champs(obj, champs, quoi):
-    exiger_dict(obj, quoi)
-    manquants = [c for c in champs if c not in obj]
-    if manquants:
-        raise ErreurVeriVote("%s : champ(s) manquant(s) %s" % (quoi, ", ".join(manquants)))
+def est_entier(valeur):
+    """Vrai entier. (En Python, True est un int : on l'exclut explicitement.)"""
+    return isinstance(valeur, int) and not isinstance(valeur, bool)
 
 
-def exiger_entier(v, quoi, mini=None, maxi=None):
-    if not est_entier(v):
-        raise ErreurVeriVote("%s : entier attendu" % quoi)
-    if mini is not None and v < mini:
-        raise ErreurVeriVote("%s : entier hors bornes (< %d)" % (quoi, mini))
-    if maxi is not None and v > maxi:
-        raise ErreurVeriVote("%s : entier hors bornes (trop grand)" % quoi)
-    return v
+def est_liste_entiers(valeur, longueur):
+    return (isinstance(valeur, list) and len(valeur) == longueur
+            and all(est_entier(v) for v in valeur))
 
 
-def exiger_chaine(v, quoi):
-    if not isinstance(v, str) or not v:
-        raise ErreurVeriVote("%s : chaine non vide attendue" % quoi)
-    return v
+def exiger_champs(objet, champs, quoi):
+    """Vérifie qu'un objet JSON contient les champs voulus, avec le bon type.
+
+    `champs` associe un nom à un type : {"id": str, "p": int, "choix": list}
+    """
+    exiger(isinstance(objet, dict), "%s : objet JSON attendu" % quoi)
+    for nom, type_attendu in champs.items():
+        exiger(nom in objet, "%s : champ %s manquant" % (quoi, nom))
+        valeur = objet[nom]
+        bon_type = est_entier(valeur) if type_attendu is int else isinstance(valeur, type_attendu)
+        exiger(bon_type, "%s : le champ %s n'a pas le bon type" % (quoi, nom))
 
 
-def exiger_hex(v, nb_octets, quoi):
-    exiger_chaine(v, quoi)
-    try:
-        b = bytes.fromhex(v)
-    except ValueError:
-        raise ErreurVeriVote("%s : hexadecimal invalide" % quoi)
-    if len(b) != nb_octets:
-        raise ErreurVeriVote("%s : %d octets attendus" % (quoi, nb_octets))
-    return b
+# ---------------------------------------------------------------------------
+# Signature d'objets JSON
+# ---------------------------------------------------------------------------
+
+def signer_json(dom, x, objet, champ="sig", ignorer=()):
+    """Ajoute à l'objet sa signature DSA-GS, dans le champ indiqué."""
+    message = canon(sans(objet, champ, *ignorer))
+    objet[champ] = list(dsa_signer(dom, x, message))
+    return objet
 
 
-def exiger_signature(v, quoi):
-    if not (isinstance(v, list) and len(v) == 2 and all(est_entier(x) for x in v)):
-        raise ErreurVeriVote("%s : signature [r, s] attendue" % quoi)
-    return v[0], v[1]
-
-
-# ----------------------------------------------------------------------------- signatures d'objets
-
-def signer_objet(dom, x, obj, champ="sig", exclus=()):
-    """Signe canon(obj sans `champ` ni `exclus`) avec DSA-GS et range [r, s] dans obj[champ]."""
-    message = canon(contenu_sans(obj, champ, *exclus))
-    r, s = dsa_signer(dom, x, message)
-    obj[champ] = [r, s]
-    return obj
-
-
-def verifier_objet(dom, y, obj, champ="sig", exclus=()):
-    """Verifie la signature DSA-GS portee par obj[champ] ; ne leve jamais d'exception."""
-    try:
-        signature = exiger_signature(obj.get(champ), champ)
-        message = canon(contenu_sans(obj, champ, *exclus))
-        return dsa_verifier(dom, y, message, signature)
-    except (ErreurVeriVote, ErreurGS, AttributeError, TypeError, ValueError):
+def signature_valide(dom, y, objet, champ="sig", ignorer=()):
+    """Vérifie la signature contenue dans l'objet, avec la clé publique y."""
+    if not est_liste_entiers(objet.get(champ), 2):
         return False
+    r, s = objet[champ]
+    return dsa_verifier(dom, y, canon(sans(objet, champ, *ignorer)), r, s)
+
+
+# ---------------------------------------------------------------------------
+# Mesure du temps
+# ---------------------------------------------------------------------------
+
+class Chrono:
+    """Mesure la durée de chaque étape :  with chrono.etape("nom"): ..."""
+
+    def __init__(self):
+        self.temps = {}
+
+    @contextmanager
+    def etape(self, nom):
+        debut = time.perf_counter()
+        yield
+        self.temps[nom] = self.temps.get(nom, 0) + time.perf_counter() - debut
+
+    def lignes(self):
+        return ["  %-42s %9.3f s" % (nom, duree) for nom, duree in self.temps.items()]
