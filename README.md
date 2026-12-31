@@ -53,7 +53,8 @@ la ligne 1.
 | `gsaudit.py` | Raccourci vers `python -m verivote audit`. |
 | `lancer_tests.py` | Lance tous les tests, plusieurs groupes à la fois. |
 | `electeurs.json` | Exemple de liste d'électeurs pour `setup --electeurs`. |
-| `rapport.pdf`, `rapport.docx` | Le rapport, et sa version modifiable. |
+| `rapport.pdf`, `rapport.docx` | Le rapport (2 pages), et sa version modifiable. |
+| `rapport_detaille.pdf`, `rapport_detaille.docx` | La version longue (12 pages), avec les annexes. |
 | `Soutenance_VeriVote.pptx` | La présentation, avec le texte à dire dans les notes. |
 | `.gitignore` | Ce que Git ne doit pas enregistrer : surtout `data/`, qui contient des clés secrètes. |
 
