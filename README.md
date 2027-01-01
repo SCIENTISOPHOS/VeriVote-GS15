@@ -52,6 +52,7 @@ la ligne 1.
 | `libgs15.py` | Rassemble les 7 blocs : les autres fichiers écrivent `from libgs15 import ...`. |
 | `gsaudit.py` | Raccourci vers `python -m verivote audit`. |
 | `lancer_tests.py` | Lance tous les tests, plusieurs groupes à la fois. |
+| `demo_oral.py` | Démonstration pour la soutenance : joue une élection dans `data/demo`, puis modifie un bulletin pour faire échouer l'audit. |
 | `electeurs.json` | Exemple de liste d'électeurs pour `setup --electeurs`. |
 | `rapport.pdf`, `rapport.docx` | Le rapport (2 pages), et sa version modifiable. |
 | `rapport_detaille.pdf`, `rapport_detaille.docx` | La version longue (12 pages), avec les annexes. |
@@ -243,5 +244,6 @@ Sujet GS15 ; FIPS-197 (AES) ; FIPS-186 (DSA) ; RFC 2104 (HMAC) ; RFC 6979 (nonce
 van Oorschot et Vanstone, *Handbook of Applied Cryptography* ; Chaum et Pedersen (1992) ; Cramer, Gennaro et
 Schoenmakers (1997).
 
-Comme le sujet l'autorise à condition de le déclarer, nous avons utilisé une IA générative : l'assistant
-Claude (Anthropic) nous a aidés pour la rédaction du code, de la documentation et du rapport.
+Nous avons utilisé une IA générative, Claude (Anthropic), pour écrire le code des sept blocs, des six phases
+et des attaques, ainsi que les tests, la documentation et le rapport. Nous avons dirigé le travail, lancé le
+programme et étudié son fonctionnement. Nous restons responsables du contenu rendu.
